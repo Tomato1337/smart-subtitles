@@ -12,7 +12,7 @@ use crate::{
     types::{set_state, EmbeddedState, SubsStatus},
 };
 use futures_util::stream::{self, StreamExt};
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -34,6 +34,10 @@ const MAX_CLUSTER: u64 = 32 << 20;
 const EST_CLUSTER_BYTES: u64 = 2 << 20;
 /// Bounded per-load cache of parsed clusters, so multiple cues in one cluster share a single read.
 const CLUSTER_CACHE_CAP: usize = 16;
+/// Length of each piece-end tail read used to force TorrServer to finish a partial piece.
+const PIECE_TAIL_BYTES: u64 = 16;
+/// Upper bound on piece-tail warm-up reads for a single retry.
+const MAX_WARM_PIECES: usize = 16;
 /// TorrServer downloads a whole torrent piece per read; this is the usual size when it does not say.
 const PIECE_FALLBACK: u64 = 4 << 20;
 /// A plain HTTP source has no pieces: only the block itself is transferred.
@@ -46,6 +50,8 @@ pub struct File {
     pub scale: f64,
     /// Bytes one read in a new place costs (a torrent piece, or the read itself).
     pub piece: u64,
+    /// Total file size from the HTTP `Content-Range` header, used to clamp piece-end reads at EOF.
+    pub file_size: Option<u64>,
     pub tracks: Vec<mkv::TextTrack>,
     /// The whole Cues body, so another track's cues parse without a second read.
     pub cues_body: Vec<u8>,
@@ -101,14 +107,77 @@ fn cluster_header(b: &[u8]) -> Result<(usize, u64), String> {
     Ok((h.body, h.size))
 }
 
-async fn read_range(st: &AppState, src: &str, from: u64, len: u64) -> Result<Vec<u8>, String> {
+/// Extracts `<total>` from an HTTP `Content-Range: bytes <start>-<end>/<total>` header.
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let trimmed = header.trim();
+    let (unit, tail) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = tail.trim().split_once('/')?;
+    if range == "*" || total == "*" {
+        return None;
+    }
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    let total: u64 = total.trim().parse().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some(total)
+}
+
+/// Computes `(start, len)` 16-byte tail reads at the end of every torrent piece touched by
+/// `[from, from + span)`. Reading the tail byte forces TorrServer MatriX to finish downloading a
+/// partially cached piece instead of returning `0x00` holes and dropping priority.
+fn piece_tail_ranges(from: u64, span: u64, piece: u64, file_size: Option<u64>) -> Vec<(u64, u64)> {
+    if piece <= PIECE_PLAIN || span == 0 {
+        return Vec::new();
+    }
+    if let Some(total) = file_size {
+        if total == 0 || from >= total {
+            return Vec::new();
+        }
+    }
+    let mut range_end = from.saturating_add(span - 1);
+    if let Some(total) = file_size {
+        range_end = range_end.min(total - 1);
+    }
+    let first_p = from / piece;
+    let last_p = range_end / piece;
+    let mut out = Vec::new();
+    for p in (first_p..=last_p).take(MAX_WARM_PIECES) {
+        let Some(piece_start) = p.checked_mul(piece) else { break };
+        let mut piece_end = match p.checked_add(1).and_then(|n| n.checked_mul(piece)) {
+            Some(next) => next - 1,
+            None => u64::MAX,
+        };
+        if let Some(total) = file_size {
+            piece_end = piece_end.min(total - 1);
+        }
+        if piece_end < piece_start {
+            break;
+        }
+        let tail_start = piece_end.saturating_sub(PIECE_TAIL_BYTES - 1).max(piece_start);
+        let tail_len = piece_end - tail_start + 1;
+        out.push((tail_start, tail_len));
+    }
+    out
+}
+
+async fn read_range_with_total(
+    http: &reqwest::Client,
+    src: &str,
+    from: u64,
+    len: u64,
+) -> Result<(Vec<u8>, Option<u64>), String> {
     let span = len.max(1);
     let cap = usize::try_from(span).map_err(|_| "слишком большой диапазон чтения Matroska".to_string())?;
     let to = from
         .checked_add(span - 1)
         .ok_or_else(|| "диапазон чтения выходит за пределы файла".to_string())?;
-    let r = st
-        .http
+    let r = http
         .get(src)
         .header(RANGE, format!("bytes={from}-{to}"))
         .timeout(Duration::from_secs(60))
@@ -118,12 +187,28 @@ async fn read_range(st: &AppState, src: &str, from: u64, len: u64) -> Result<Vec
     if r.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err("сервер не поддерживает Range".into());
     }
-    super::sidecar::read_bounded(r, cap).await.map_err(|e| e.to_string())
+    let total = r
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total);
+    let body = super::sidecar::read_bounded(r, cap).await.map_err(|e| e.to_string())?;
+    Ok((body, total))
+}
+
+async fn read_range(http: &reqwest::Client, src: &str, from: u64, len: u64) -> Result<Vec<u8>, String> {
+    Ok(read_range_with_total(http, src, from, len).await?.0)
+}
+
+async fn warm_pieces(http: &reqwest::Client, src: &str, from: u64, span: u64, piece: u64, file_size: Option<u64>) {
+    for (start, len) in piece_tail_ranges(from, span, piece, file_size) {
+        let _ = read_range(http, src, start, len).await;
+    }
 }
 
 /// Body of the element whose header starts at `at`: from the already-read head, else one header
 /// read and one body read. `max` bounds the element size.
-async fn body_at(st: &AppState, src: &str, at: u64, head: &[u8], max: u64) -> Result<Vec<u8>, String> {
+async fn body_at(http: &reqwest::Client, src: &str, at: u64, head: &[u8], max: u64) -> Result<Vec<u8>, String> {
     if let Some(buf) = usize::try_from(at).ok().and_then(|off| head.get(off..)) {
         if let Ok((hn, size)) = elem_header(buf) {
             if size > 0 && size <= max {
@@ -135,7 +220,7 @@ async fn body_at(st: &AppState, src: &str, at: u64, head: &[u8], max: u64) -> Re
             }
         }
     }
-    let hdr = read_range(st, src, at, 16).await?;
+    let hdr = read_range(http, src, at, 16).await?;
     let (hn, size) = elem_header(&hdr)?;
     if size == 0 || size > max {
         return Err(format!("неожиданный размер элемента Matroska: {size}"));
@@ -143,7 +228,7 @@ async fn body_at(st: &AppState, src: &str, at: u64, head: &[u8], max: u64) -> Re
     let next = at
         .checked_add(hn as u64)
         .ok_or_else(|| "смещение элемента Matroska переполнено".to_string())?;
-    read_range(st, src, next, size).await
+    read_range(http, src, next, size).await
 }
 
 async fn get_or_cache_ok<F, Fut>(
@@ -177,21 +262,21 @@ pub async fn index(st: &Arc<AppState>, s: &Arc<Session>, track: Option<u64>) -> 
 }
 
 async fn read_index(st: &Arc<AppState>, s: &Arc<Session>) -> Result<Index, String> {
-    let head_bytes = read_range(st, &s.src, 0, 64 * 1024).await?;
+    let (head_bytes, file_size) = read_range_with_total(&st.http, &s.src, 0, 64 * 1024).await?;
     let mut head = mkv::parse_head(&head_bytes).map_err(|e| e.to_string())?;
     if head.cues.is_none() {
         // The first SeekHead can name a second one deeper in the file.
         if let Some(more) = head.more {
-            let body = body_at(st, &s.src, more, &head_bytes, MAX_INFO).await?;
+            let body = body_at(&st.http, &s.src, more, &head_bytes, MAX_INFO).await?;
             mkv::merge_seek_head(&mut head, &body);
         }
     }
     let scale = match head.info {
-        Some((at, _)) => mkv::parse_scale(&body_at(st, &s.src, at, &head_bytes, MAX_INFO).await?),
+        Some((at, _)) => mkv::parse_scale(&body_at(&st.http, &s.src, at, &head_bytes, MAX_INFO).await?),
         None => mkv::parse_scale(&[]),
     };
     let tracks = match head.tracks {
-        Some((at, _)) => mkv::parse_tracks(&body_at(st, &s.src, at, &head_bytes, MAX_TRACKS).await?),
+        Some((at, _)) => mkv::parse_tracks(&body_at(&st.http, &s.src, at, &head_bytes, MAX_TRACKS).await?),
         None => vec![],
     };
     let english = mkv::pick_track(&tracks);
@@ -199,13 +284,13 @@ async fn read_index(st: &Arc<AppState>, s: &Arc<Session>) -> Result<Index, Strin
         return Err("в файле нет встроенных английских субтитров".into());
     }
     let (at, _) = head.cues.ok_or("в файле нет индекса Cues")?;
-    let cues_body = body_at(st, &s.src, at, &head_bytes, MAX_CUES).await?;
+    let cues_body = body_at(&st.http, &s.src, at, &head_bytes, MAX_CUES).await?;
     let piece = if torrserver::target(&s.src).is_some() {
         torrserver::piece_length(st, &s.src).await.unwrap_or(PIECE_FALLBACK)
     } else {
         PIECE_PLAIN
     };
-    let file = Arc::new(File { seg_data: head.seg_data, scale, piece, tracks, cues_body });
+    let file = Arc::new(File { seg_data: head.seg_data, scale, piece, file_size, tracks, cues_body });
     let mut last_err = "в файле нет встроенных английских субтитров".to_string();
     for t in mkv::pick_track(&file.tracks) {
         match file.index(t) {
@@ -415,7 +500,20 @@ struct Fetched {
     dur: Option<f64>,
 }
 
-type ClusterCell = Arc<tokio::sync::OnceCell<Arc<Vec<mkv::ClusterBlock>>>>;
+#[derive(Debug, Clone)]
+struct FetchErr {
+    msg: String,
+    /// Actual byte span learned from the element header before failing, if any, so retry piece
+    /// warm-up covers every piece of a cluster larger than `EST_CLUSTER_BYTES`.
+    warm_span: Option<u64>,
+}
+
+struct ParsedCluster {
+    span: u64,
+    blocks: Vec<mkv::ClusterBlock>,
+}
+
+type ClusterCell = Arc<tokio::sync::OnceCell<Arc<ParsedCluster>>>;
 
 /// Bounded per-load LRU cache of parsed Cluster blocks keyed by Cluster offset. Using `OnceCell`
 /// per cluster coalesces concurrent buffered fetches of cues in the same cluster into one HTTP read
@@ -461,10 +559,18 @@ impl ClusterCache {
         cell
     }
 
-    async fn get_or_load<F, Fut>(&self, cluster: u64, loader: F) -> Result<Arc<Vec<mkv::ClusterBlock>>, String>
+    fn invalidate(&self, cluster: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.entries.remove(&cluster);
+        if let Some(pos) = g.order.iter().position(|k| *k == cluster) {
+            g.order.remove(pos);
+        }
+    }
+
+    async fn get_or_load<F, Fut>(&self, cluster: u64, loader: F) -> Result<Arc<ParsedCluster>, FetchErr>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<mkv::ClusterBlock>, String>>,
+        Fut: std::future::Future<Output = Result<ParsedCluster, FetchErr>>,
     {
         let cell = self.cell(cluster);
         cell.get_or_try_init(|| async move { loader().await.map(Arc::new) })
@@ -487,43 +593,54 @@ fn match_cluster_blocks(blocks: &[mkv::ClusterBlock], cue_time: f64, scale: f64)
 
 /// Fast path when `CueRelativePosition` is present: one 4 KiB window read, and one exact re-read
 /// when the block is longer than the window.
-async fn fetch_by_rel(st: &AppState, s: &Session, idx: &Index, cluster: u64, rel: u64) -> Result<Fetched, String> {
+async fn fetch_by_rel(
+    http: &reqwest::Client,
+    src: &str,
+    idx: &Index,
+    cluster: u64,
+    rel: u64,
+) -> Result<Fetched, FetchErr> {
     let track = idx.track.number;
+    let err = |msg: String, warm_span: Option<u64>| FetchErr { msg, warm_span };
     let base = cluster
         .checked_add(rel)
-        .ok_or_else(|| "смещение блока субтитров переполнено".to_string())?;
+        .ok_or_else(|| err("смещение блока субтитров переполнено".into(), None))?;
     let win_at = base
         .checked_add(5)
-        .ok_or_else(|| "смещение окна субтитров переполнено".to_string())?;
-    let win = read_range(st, &s.src, win_at, WINDOW).await?;
+        .ok_or_else(|| err("смещение окна субтитров переполнено".into(), None))?;
+    let win = read_range(http, src, win_at, WINDOW).await.map_err(|m| err(m, None))?;
     if let Some((_, dur, text)) = mkv::block_in_window(&win, track) {
         return Ok(Fetched { text, dur: dur.map(|d| d as f64 * idx.file.scale) });
     }
     // Either the text did not fit the window, or the position holds something else entirely.
     let Some((l, total)) = mkv::block_span(&win, track) else {
-        return Err("блок субтитров не найден".into());
+        return Err(err("блок субтитров не найден".into(), None));
     };
+    let span = Some((4u64.saturating_add(l as u64)).saturating_add(total));
     let exact_at = cluster
         .checked_add(4)
         .and_then(|v| v.checked_add(l as u64))
         .and_then(|v| v.checked_add(rel))
-        .ok_or_else(|| "смещение блока субтитров переполнено".to_string())?;
-    let exact = read_range(st, &s.src, exact_at, total).await?;
+        .ok_or_else(|| err("смещение блока субтитров переполнено".into(), span))?;
+    let exact = read_range(http, src, exact_at, total).await.map_err(|m| err(m, span))?;
     let Some((_, dur, text)) = mkv::block_in_window(&exact, track) else {
-        return Err("блок субтитров не прочитан".into());
+        return Err(err("блок субтитров не прочитан".into(), span));
     };
     Ok(Fetched { text, dur: dur.map(|d| d as f64 * idx.file.scale) })
 }
 
 /// Reads the 16-byte Cluster header and body at `cluster`, then extracts all track blocks.
 async fn read_cluster_blocks(
-    st: &AppState,
-    s: &Session,
+    http: &reqwest::Client,
+    src: &str,
     idx: &Index,
     cluster: u64,
-) -> Result<Vec<mkv::ClusterBlock>, String> {
-    let hdr = read_range(st, &s.src, cluster, 16).await?;
-    let (hn, size) = cluster_header(&hdr)?;
+) -> Result<ParsedCluster, FetchErr> {
+    let hdr = read_range(http, src, cluster, 16)
+        .await
+        .map_err(|msg| FetchErr { msg, warm_span: None })?;
+    let (hn, size) = cluster_header(&hdr).map_err(|msg| FetchErr { msg, warm_span: None })?;
+    let span = (hn as u64).saturating_add(size);
     let body = if let Some(slice) = usize::try_from(size)
         .ok()
         .and_then(|sz| hn.checked_add(sz))
@@ -533,65 +650,97 @@ async fn read_cluster_blocks(
     } else {
         let body_at = cluster
             .checked_add(hn as u64)
-            .ok_or_else(|| "смещение кластера Matroska переполнено".to_string())?;
-        let bytes = read_range(st, &s.src, body_at, size).await?;
+            .ok_or_else(|| FetchErr { msg: "смещение кластера Matroska переполнено".into(), warm_span: Some(span) })?;
+        let bytes = read_range(http, src, body_at, size)
+            .await
+            .map_err(|msg| FetchErr { msg, warm_span: Some(span) })?;
         if (bytes.len() as u64) < size {
-            return Err("неполный кластер Matroska".into());
+            return Err(FetchErr { msg: "неполный кластер Matroska".into(), warm_span: Some(span) });
         }
         bytes
     };
-    Ok(mkv::parse_cluster_blocks(&body, idx.track.number, idx.file.scale))
+    let blocks = mkv::parse_cluster_blocks(&body, idx.track.number, idx.file.scale)
+        .map_err(|e| FetchErr { msg: e.to_string(), warm_span: Some(span) })?;
+    Ok(ParsedCluster { span, blocks })
 }
 
 /// Matroska v2 path when `CueRelativePosition` is absent: fetch and cache the Cluster, then match by time.
 async fn fetch_by_cluster(
-    st: &AppState,
-    s: &Session,
+    http: &reqwest::Client,
+    src: &str,
     idx: &Index,
     cache: &ClusterCache,
     cue: &mkv::CueRef,
-) -> Result<Vec<Fetched>, String> {
-    let blocks = cache
-        .get_or_load(cue.cluster, || read_cluster_blocks(st, s, idx, cue.cluster))
+) -> Result<Vec<Fetched>, FetchErr> {
+    let parsed = cache
+        .get_or_load(cue.cluster, || read_cluster_blocks(http, src, idx, cue.cluster))
         .await?;
-    let matched = match_cluster_blocks(&blocks, cue.time, idx.file.scale);
+    let matched = match_cluster_blocks(&parsed.blocks, cue.time, idx.file.scale);
     if matched.is_empty() {
-        return Err("блок субтитров не найден".into());
+        cache.invalidate(cue.cluster);
+        return Err(FetchErr { msg: "блок субтитров не найден".into(), warm_span: Some(parsed.span) });
     }
     Ok(matched)
 }
 
 async fn fetch_once(
-    st: &AppState,
-    s: &Session,
+    http: &reqwest::Client,
+    src: &str,
     idx: &Index,
     cache: &ClusterCache,
     cue: &mkv::CueRef,
-) -> Result<Vec<Fetched>, String> {
+) -> Result<Vec<Fetched>, FetchErr> {
     match cue.rel {
-        Some(rel) => Ok(vec![fetch_by_rel(st, s, idx, cue.cluster, rel).await?]),
-        None => fetch_by_cluster(st, s, idx, cache, cue).await,
+        Some(rel) => Ok(vec![fetch_by_rel(http, src, idx, cue.cluster, rel).await?]),
+        None => fetch_by_cluster(http, src, idx, cache, cue).await,
     }
 }
 
+fn warm_window(cue: &mkv::CueRef, learned_span: Option<u64>) -> (u64, u64) {
+    match cue.rel {
+        Some(rel) => (cue.cluster.saturating_add(rel), learned_span.unwrap_or(WINDOW + 12)),
+        None => (cue.cluster, learned_span.unwrap_or(EST_CLUSTER_BYTES)),
+    }
+}
+
+async fn fetch_with_backoff(
+    http: &reqwest::Client,
+    src: &str,
+    idx: &Index,
+    cache: &ClusterCache,
+    cue: &mkv::CueRef,
+    backoff_unit: Duration,
+) -> Result<Vec<Fetched>, String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        match fetch_once(http, src, idx, cache, cue).await {
+            Ok(f) => return Ok(f),
+            Err(e) => {
+                last = e.msg;
+                if attempt + 1 < 3 {
+                    if idx.file.piece > PIECE_PLAIN {
+                        let (from, span) = warm_window(cue, e.warm_span);
+                        warm_pieces(http, src, from, span, idx.file.piece, idx.file.file_size).await;
+                    }
+                    let wait = backoff_unit.saturating_mul((attempt + 1) as u32);
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 async fn fetch(
-    st: &AppState,
-    s: &Session,
+    http: &reqwest::Client,
+    src: &str,
     idx: &Index,
     cache: &ClusterCache,
     cue: &mkv::CueRef,
 ) -> Result<Vec<Fetched>, String> {
-    let mut last = String::new();
-    for attempt in 0..3u64 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(attempt)).await;
-        }
-        match fetch_once(st, s, idx, cache, cue).await {
-            Ok(f) => return Ok(f),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    fetch_with_backoff(http, src, idx, cache, cue, Duration::from_secs(1)).await
 }
 
 fn push_fetched(buf: &mut Vec<RawCue>, cues: &[mkv::CueRef], i: usize, got: Vec<Fetched>) {
@@ -620,7 +769,7 @@ async fn load(st: Arc<AppState>, s: Arc<Session>, idx: Arc<Index>, from: usize, 
         let mut lines = stream::iter(range.0..range.1)
             .map(move |i| {
                 let (st, s, idx, cache) = (st2.clone(), s2.clone(), idx2.clone(), cache2.clone());
-                async move { (i, fetch(&st, &s, &idx, &cache, &idx.cues[i]).await) }
+                async move { (i, fetch(&st.http, &s.src, &idx, &cache, &idx.cues[i]).await) }
             })
             .buffered(width);
         loop {
@@ -892,8 +1041,83 @@ mod tests {
         assert_eq!((out[3].text.as_str(), out[3].start, out[3].end), ("After", 14.5, 19.5));
     }
 
+    fn parsed(span: u64, blocks: Vec<mkv::ClusterBlock>) -> ParsedCluster {
+        ParsedCluster { span, blocks }
+    }
+
+    fn ferr(msg: &str) -> FetchErr {
+        FetchErr { msg: msg.into(), warm_span: None }
+    }
+
+    #[test]
+    fn parse_content_range_total_parses_valid_and_rejects_malformed() {
+        assert_eq!(parse_content_range_total("bytes 0-65535/9322098604"), Some(9_322_098_604));
+        assert_eq!(parse_content_range_total("Bytes 0-0/1"), Some(1));
+        assert_eq!(parse_content_range_total("  bytes   10-20/100  "), Some(100));
+        assert_eq!(parse_content_range_total("bytes 0-63/*"), None);
+        assert_eq!(parse_content_range_total("bytes */100"), None);
+        assert_eq!(parse_content_range_total("items 0-10/100"), None);
+        assert_eq!(parse_content_range_total("bytes 10-5/100"), None);
+        assert_eq!(parse_content_range_total("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range_total("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range_total(""), None);
+        assert_eq!(parse_content_range_total("bytes nope"), None);
+    }
+
+    #[test]
+    fn piece_tail_ranges_handles_single_multi_eof_plain_and_bounds() {
+        let piece_4m = 4u64 << 20;
+        let total = 9_322_098_604u64;
+
+        // Plain HTTP or invalid inputs produce no warm-up ranges.
+        assert!(piece_tail_ranges(0, 4096, PIECE_PLAIN, Some(total)).is_empty());
+        assert!(piece_tail_ranges(0, 4096, 1024, Some(total)).is_empty());
+        assert!(piece_tail_ranges(0, 0, piece_4m, Some(total)).is_empty());
+        assert!(piece_tail_ranges(0, 16, piece_4m, Some(0)).is_empty());
+        assert!(piece_tail_ranges(total, 16, piece_4m, Some(total)).is_empty());
+
+        // Single piece (Breaking Bad piece 53: [222_298_112 ..= 226_492_415]).
+        assert_eq!(
+            piece_tail_ranges(222_355_353, 16, piece_4m, Some(total)),
+            vec![(226_492_400, 16)]
+        );
+
+        // Multi-piece straddle (Breaking Bad piece 58 -> 59).
+        assert_eq!(
+            piece_tail_ranges(247_320_036, EST_CLUSTER_BYTES, piece_4m, Some(total)),
+            vec![(247_463_920, 16), (251_658_224, 16)]
+        );
+
+        // EOF clamping: last piece shorter than 16 bytes (6 bytes into piece 1).
+        let eof_short = piece_4m + 6;
+        assert_eq!(
+            piece_tail_ranges(piece_4m, EST_CLUSTER_BYTES, piece_4m, Some(eof_short)),
+            vec![(piece_4m, 6)]
+        );
+        // Tiny 5-byte file: clamped to (0, 5).
+        assert_eq!(piece_tail_ranges(0, 100, piece_4m, Some(5)), vec![(0, 5)]);
+        // Near EOF with huge span does not emit phantom pieces beyond file_size.
+        assert_eq!(
+            piece_tail_ranges(total - 100, 16 << 20, piece_4m, Some(total)),
+            vec![(total - 16, 16)]
+        );
+
+        // Without file_size, still produces exact un-clamped piece tails.
+        assert_eq!(
+            piece_tail_ranges(222_355_353, 16, piece_4m, None),
+            vec![(226_492_400, 16)]
+        );
+
+        // Capped at MAX_WARM_PIECES even for a huge span.
+        let capped = piece_tail_ranges(0, 100 * piece_4m, piece_4m, Some(200 * piece_4m));
+        assert_eq!(capped.len(), MAX_WARM_PIECES);
+
+        // Near u64::MAX must not overflow or panic.
+        let _ = piece_tail_ranges(u64::MAX - 8, 1024, piece_4m, None);
+    }
+
     #[tokio::test]
-    async fn cluster_cache_coalesces_concurrent_loads_retries_errors_and_bounds_entries() {
+    async fn cluster_cache_coalesces_concurrent_loads_retries_errors_bounds_and_invalidates() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let cache = Arc::new(ClusterCache::new(2));
         let loads = Arc::new(AtomicUsize::new(0));
@@ -907,7 +1131,7 @@ mod tests {
             c1.get_or_load(100, || async move {
                 l1.fetch_add(1, Ordering::SeqCst);
                 b1.notified().await;
-                Ok(vec![mkv::ClusterBlock { time: 1.0, duration: None, text: "A".into() }])
+                Ok(parsed(64, vec![mkv::ClusterBlock { time: 1.0, duration: None, text: "A".into() }]))
             })
             .await
         };
@@ -916,54 +1140,231 @@ mod tests {
             b2.notify_one();
             c2.get_or_load(100, || async move {
                 l2.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![])
+                Ok(parsed(64, vec![]))
             })
             .await
         };
         let (r1, r2) = tokio::join!(f1, f2);
-        assert_eq!(r1.unwrap()[0].text, "A");
-        assert_eq!(r2.unwrap()[0].text, "A");
+        assert_eq!(r1.unwrap().blocks[0].text, "A");
+        assert_eq!(r2.unwrap().blocks[0].text, "A");
         assert_eq!(loads.load(Ordering::SeqCst), 1);
 
-        // Transient error on cluster 200 is NOT cached; retry succeeds.
+        // Transient error (e.g. corrupt zero-gapped cluster body) is NOT cached; retry succeeds.
         let err = cache
             .get_or_load(200, || async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                Err("transient".into())
+                Err(ferr("corrupt cluster"))
             })
             .await;
         assert!(err.is_err());
         let ok = cache
             .get_or_load(200, || async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![mkv::ClusterBlock { time: 2.0, duration: None, text: "B".into() }])
+                Ok(parsed(64, vec![mkv::ClusterBlock { time: 2.0, duration: None, text: "B".into() }]))
             })
             .await
             .unwrap();
-        assert_eq!(ok[0].text, "B");
+        assert_eq!(ok.blocks[0].text, "B");
         assert_eq!(loads.load(Ordering::SeqCst), 3);
 
         // Touch 100 (LRU refresh so 200 is oldest), then load 300 -> 200 evicted, 100 kept.
         let hit = cache
             .get_or_load(100, || async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                Err("must hit cache".into())
+                Err(ferr("must hit cache"))
             })
             .await
             .unwrap();
-        assert_eq!(hit[0].text, "A");
+        assert_eq!(hit.blocks[0].text, "A");
         let c300 = cache
             .get_or_load(300, || async {
                 loads.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![mkv::ClusterBlock { time: 3.0, duration: None, text: "C".into() }])
+                Ok(parsed(64, vec![mkv::ClusterBlock { time: 3.0, duration: None, text: "C".into() }]))
             })
             .await
             .unwrap();
-        assert_eq!(c300[0].text, "C");
+        assert_eq!(c300.blocks[0].text, "C");
         assert_eq!(cache.inner.lock().unwrap().entries.len(), 2);
         assert!(cache.inner.lock().unwrap().entries.contains_key(&100));
         assert!(cache.inner.lock().unwrap().entries.contains_key(&300));
         assert!(!cache.inner.lock().unwrap().entries.contains_key(&200));
+
+        // invalidate() removes the cached entry so the next load re-fetches cleanly.
+        cache.invalidate(100);
+        cache.invalidate(999); // non-existent key is a safe no-op
+        assert!(!cache.inner.lock().unwrap().entries.contains_key(&100));
+        let reloaded = cache
+            .get_or_load(100, || async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(parsed(64, vec![mkv::ClusterBlock { time: 1.0, duration: None, text: "A2".into() }]))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reloaded.blocks[0].text, "A2");
+        assert_eq!(loads.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn fetch_warms_partial_piece_tails_and_recovers_from_zeros_for_v2_and_v4() {
+        use axum::{
+            extract::State,
+            http::{header, HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+        use std::sync::Mutex;
+
+        // Minimal EBML encoder for building two valid clusters in a synthetic 3-piece file.
+        fn ebml_size(n: usize, len: usize) -> Vec<u8> {
+            let mut v = vec![0u8; len];
+            let mut x = n as u64;
+            for k in (0..len).rev() {
+                v[k] = (x & 0xFF) as u8;
+                x >>= 8;
+            }
+            v[0] |= 1u8 << (8 - len);
+            v
+        }
+        fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let len = (1..=8).find(|l| (body.len() as u64) < (1u64 << (7 * *l as u32)) - 1).unwrap();
+            let mut out = id.to_vec();
+            out.extend(ebml_size(body.len(), len));
+            out.extend_from_slice(body);
+            out
+        }
+        fn be_uint(n: u64) -> Vec<u8> {
+            let b = n.to_be_bytes();
+            b[b.iter().position(|x| *x != 0).unwrap_or(7)..].to_vec()
+        }
+        fn blk(track: u64, tc: i16, text: &str) -> Vec<u8> {
+            let mut b = vec![0x80 | track as u8];
+            b.extend(tc.to_be_bytes());
+            b.push(0);
+            b.extend_from_slice(text.as_bytes());
+            b
+        }
+        fn make_cluster(cluster_ts: u64, pad: usize, tc: i16, dur: u64, text: &str) -> (Vec<u8>, usize) {
+            let mut body = el(&[0xE7], &be_uint(cluster_ts));
+            if pad > 0 {
+                body.extend(el(&[0xA3], &blk(1, 0, &"V".repeat(pad))));
+            }
+            let rel = body.len();
+            let mut bg = el(&[0xA1], &blk(13, tc, text));
+            bg.extend(el(&[0x9B], &be_uint(dur)));
+            body.extend(el(&[0xA0], &bg));
+            // 4-byte ID + 4-byte explicit size so rel offset calculation is deterministic.
+            let mut full = vec![0x1F, 0x43, 0xB6, 0x75];
+            full.extend(ebml_size(body.len(), 4));
+            full.extend(body);
+            (full, rel)
+        }
+
+        let piece: usize = 65_536;
+        let total = piece * 3;
+        let mut data = vec![0u8; total];
+
+        // Cluster 1 starts near the end of piece 0 (complete) and extends into piece 1 (initially partial):
+        // its header is readable on attempt 0, while its body has a 0x00 hole mid-cluster!
+        let c1_at = piece - 24;
+        let (c1_bytes, _) = make_cluster(10_000, 64, 500, 2500, "Recovered mid-cluster");
+        data[c1_at..c1_at + c1_bytes.len()].copy_from_slice(&c1_bytes);
+
+        // Cluster 2 sits entirely inside piece 2 (initially partial): header itself is 0x00 on attempt 0.
+        let c2_at = piece * 2;
+        let (c2_bytes, c2_rel) = make_cluster(20_000, 16, 250, 1500, "Recovered header and v4");
+        data[c2_at..c2_at + c2_bytes.len()].copy_from_slice(&c2_bytes);
+
+        #[derive(Clone)]
+        struct MockTorrServer {
+            data: Arc<Vec<u8>>,
+            piece: usize,
+            /// Pieces listed here return 0x00 until a request touches the piece's final byte.
+            partial: Arc<Mutex<HashSet<usize>>>,
+            tail_hits: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+
+        async fn serve(State(st): State<MockTorrServer>, headers: HeaderMap) -> impl IntoResponse {
+            let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap();
+            let (s, e) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+            let start: usize = s.parse().unwrap();
+            let end: usize = e.parse::<usize>().unwrap().min(st.data.len() - 1);
+            let mut partial = st.partial.lock().unwrap();
+            let first_p = start / st.piece;
+            let last_p = end / st.piece;
+            for p in first_p..=last_p {
+                let p_end = ((p + 1) * st.piece).min(st.data.len()) - 1;
+                if end >= p_end && start <= p_end && partial.remove(&p) {
+                    st.tail_hits.lock().unwrap().push((start, end));
+                }
+            }
+            let mut body = st.data[start..=end].to_vec();
+            for (idx, b) in body.iter_mut().enumerate() {
+                if partial.contains(&((start + idx) / st.piece)) {
+                    *b = 0;
+                }
+            }
+            let cr = format!("bytes {start}-{end}/{}", st.data.len());
+            (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, cr)], body)
+        }
+
+        let partial = Arc::new(Mutex::new(HashSet::from([1usize, 2usize])));
+        let tail_hits = Arc::new(Mutex::new(Vec::new()));
+        let mock = MockTorrServer {
+            data: Arc::new(data),
+            piece,
+            partial: partial.clone(),
+            tail_hits: tail_hits.clone(),
+        };
+        let app = Router::new().route("/video.mkv", get(serve)).with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/video.mkv");
+        let (_, parsed_total) = read_range_with_total(&http, &url, 0, 16).await.unwrap();
+        assert_eq!(parsed_total, Some(total as u64));
+
+        let idx = Index {
+            track: mkv::TextTrack { number: 13, name: String::new(), lang: "eng".into(), forced: false },
+            cues: vec![],
+            file: Arc::new(File {
+                seg_data: 0,
+                scale: 0.001,
+                piece: piece as u64,
+                file_size: parsed_total,
+                tracks: vec![],
+                cues_body: vec![],
+            }),
+        };
+        let cache = ClusterCache::new(CLUSTER_CACHE_CAP);
+
+        // 1. Mid-cluster 0x00 hole (piece 1 partial): must NOT cache corrupt body, warms piece 1 tail, recovers.
+        let cue1 = mkv::CueRef { time: 10.5, duration: None, cluster: c1_at as u64, rel: None };
+        let got1 = fetch_with_backoff(&http, &url, &idx, &cache, &cue1, Duration::ZERO).await.unwrap();
+        assert_eq!(got1, vec![Fetched { text: "Recovered mid-cluster".into(), dur: Some(2.5) }]);
+
+        // 2. Cluster header 0x00 hole (piece 2 partial): warms piece 2 tail, recovers.
+        let cue2 = mkv::CueRef { time: 20.25, duration: None, cluster: c2_at as u64, rel: None };
+        let got2 = fetch_with_backoff(&http, &url, &idx, &cache, &cue2, Duration::ZERO).await.unwrap();
+        assert_eq!(got2, vec![Fetched { text: "Recovered header and v4".into(), dur: Some(1.5) }]);
+
+        // 3. Matroska v4 (rel: Some) on partial piece 2: warms piece 2 tail and recovers via fast window path.
+        partial.lock().unwrap().insert(2);
+        let cue3 = mkv::CueRef { time: 20.25, duration: None, cluster: c2_at as u64, rel: Some(c2_rel as u64) };
+        let got3 = fetch_with_backoff(&http, &url, &idx, &cache, &cue3, Duration::ZERO).await.unwrap();
+        assert_eq!(got3, vec![Fetched { text: "Recovered header and v4".into(), dur: Some(1.5) }]);
+
+        assert_eq!(
+            *tail_hits.lock().unwrap(),
+            vec![
+                (piece * 2 - 16, piece * 2 - 1),
+                (piece * 3 - 16, piece * 3 - 1),
+                (piece * 3 - 16, piece * 3 - 1),
+            ]
+        );
+        srv.abort();
     }
 
     #[test]
@@ -1011,6 +1412,7 @@ mod tests {
                 seg_data: 0,
                 scale: 0.001,
                 piece: 4096,
+                file_size: None,
                 tracks: vec![],
                 cues_body: vec![],
             }),
@@ -1064,97 +1466,55 @@ mod tests {
     async fn live_mkv_stream_reads_cues_and_lines() {
         let url = std::env::var("SMARTSUBS_MKV_SMOKE_URL").expect("set SMARTSUBS_MKV_SMOKE_URL");
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let range = |from: u64, len: u64| {
-            let http = http.clone();
-            let url = url.clone();
-            async move {
-                let to = from + len.max(1) - 1;
-                let r = http
-                    .get(&url)
-                    .header(RANGE, format!("bytes={from}-{to}"))
-                    .timeout(Duration::from_secs(60))
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(r.status(), reqwest::StatusCode::PARTIAL_CONTENT);
-                super::super::sidecar::read_bounded(r, len.max(1) as usize).await.unwrap()
-            }
-        };
-        let head_bytes = range(0, 64 * 1024).await;
+        let (head_bytes, file_size) = read_range_with_total(&http, &url, 0, 64 * 1024).await.unwrap();
+        assert!(file_size.is_some(), "expected Content-Range total file_size");
         let mut head = mkv::parse_head(&head_bytes).unwrap();
-        let body_at = |at: u64, max: u64| {
-            let head_bytes = head_bytes.clone();
-            async move {
-                if let Some(buf) = usize::try_from(at).ok().and_then(|o| head_bytes.get(o..)) {
-                    if let Ok((hn, size)) = elem_header(buf) {
-                        if size > 0 && size <= max {
-                            if let Some(body) = buf.get(hn..hn + size as usize) {
-                                return body.to_vec();
-                            }
-                        }
-                    }
-                }
-                let hdr = range(at, 16).await;
-                let (hn, size) = elem_header(&hdr).unwrap();
-                assert!(size > 0 && size <= max);
-                range(at + hn as u64, size).await
-            }
-        };
         if head.cues.is_none() {
             if let Some(more) = head.more {
-                let body = body_at(more, MAX_INFO).await;
+                let body = body_at(&http, &url, more, &head_bytes, MAX_INFO).await.unwrap();
                 mkv::merge_seek_head(&mut head, &body);
             }
         }
         let scale = match head.info {
-            Some((at, _)) => mkv::parse_scale(&body_at(at, MAX_INFO).await),
+            Some((at, _)) => mkv::parse_scale(&body_at(&http, &url, at, &head_bytes, MAX_INFO).await.unwrap()),
             None => mkv::parse_scale(&[]),
         };
-        let tracks = mkv::parse_tracks(&body_at(head.tracks.unwrap().0, MAX_TRACKS).await);
+        let tracks = mkv::parse_tracks(&body_at(&http, &url, head.tracks.unwrap().0, &head_bytes, MAX_TRACKS).await.unwrap());
         let picked = mkv::pick_track(&tracks);
-        let track = picked[0];
-        let cues_body = body_at(head.cues.unwrap().0, MAX_CUES).await;
+        let track = picked[0].clone();
+        let cues_body = body_at(&http, &url, head.cues.unwrap().0, &head_bytes, MAX_CUES).await.unwrap();
         let cues = mkv::parse_cues(&cues_body, head.seg_data, track.number, scale);
         assert!(cues.len() >= 20, "expected >= 20 cues, got {}", cues.len());
-        let (est_all, est_head) = estimate(&cues, 0, HEAD_SECS, PIECE_FALLBACK);
+        let piece = if torrserver::target(&url).is_some() { PIECE_FALLBACK } else { PIECE_PLAIN };
+        let (est_all, est_head) = estimate(&cues, 0, HEAD_SECS, piece);
         eprintln!(
-            "track #{} ({}) cues={} rel_none={} est_all={}MiB est_head={}MiB",
+            "track #{} ({}) file_size={:?} cues={} rel_none={} est_all={}MiB est_head={}MiB",
             track.number,
-            track_label(track),
+            track_label(&track),
+            file_size,
             cues.len(),
             cues.iter().filter(|c| c.rel.is_none()).count(),
             est_all >> 20,
             est_head >> 20
         );
 
+        let file = Arc::new(File { seg_data: head.seg_data, scale, piece, file_size, tracks, cues_body });
+        let idx = Index { track, cues, file };
         let cache = ClusterCache::new(CLUSTER_CACHE_CAP);
-        let mut extracted = Vec::new();
-        for c in cues.iter().take(10) {
-            if c.rel.is_some() {
-                continue;
-            }
-            let hdr = range(c.cluster, 16).await;
-            let Ok((hn, size)) = cluster_header(&hdr) else {
-                eprintln!("skipping uncached/non-cluster piece at {}", c.cluster);
-                continue;
-            };
-            let blocks = cache
-                .get_or_load(c.cluster, || async {
-                    let body = range(c.cluster + hn as u64, size).await;
-                    Ok(mkv::parse_cluster_blocks(&body, track.number, scale))
-                })
+        let take_n = idx.cues.len().min(10);
+        for (i, c) in idx.cues.iter().take(take_n).enumerate() {
+            let got = fetch(&http, &url, &idx, &cache, c)
                 .await
-                .unwrap();
-            let matched = match_cluster_blocks(&blocks, c.time, scale);
-            assert!(!matched.is_empty(), "cue at {}s not matched in cluster {}", c.time, c.cluster);
-            for m in matched {
-                eprintln!("  [{:.3}s dur={:?}] {}", c.time, m.dur, m.text.replace('\r', "").replace('\n', " / "));
-                extracted.push(m);
-            }
-            if extracted.len() >= 4 {
-                break;
+                .unwrap_or_else(|e| panic!("cue #{i} at {:.3}s (cluster {}) failed: {e}", c.time, c.cluster));
+            assert!(!got.is_empty(), "cue #{i} at {:.3}s returned no lines", c.time);
+            for m in got {
+                eprintln!(
+                    "  #{i} [{:.3}s dur={:?}] {}",
+                    c.time,
+                    m.dur,
+                    m.text.replace('\r', "").replace('\n', " / ")
+                );
             }
         }
-        assert!(!extracted.is_empty(), "expected at least one extracted line");
     }
 }

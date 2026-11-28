@@ -439,27 +439,39 @@ fn parse_block_data(block: &[u8], track: u64) -> Option<(i16, String)> {
     Some((tc, String::from_utf8_lossy(&frame[3..]).into_owned()))
 }
 
+fn bad_cluster() -> anyhow::Error {
+    anyhow!("повреждённый или неполный кластер Matroska")
+}
+
 /// Extracts every non-laced block of `track` from a Cluster body, skipping other tracks by element
 /// headers. Absolute timestamps combine Cluster `Timestamp` (`0xE7`) with each block's signed `i16`
-/// relative timecode without overflow.
-pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> Vec<ClusterBlock> {
+/// relative timecode without overflow. Returns `Err` if walking does not cleanly reach the end of
+/// `cluster_body` (e.g. a zero-filled partial torrent piece or truncated EBML element).
+pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> anyhow::Result<Vec<ClusterBlock>> {
     let mut cluster_ts: u64 = 0;
     let mut raw: Vec<(i16, Option<u64>, String)> = Vec::new();
     let mut i = 0usize;
     while i < cluster_body.len() {
-        let Some(h) = header(cluster_body, i) else { break };
+        let h = header(cluster_body, i).ok_or_else(bad_cluster)?;
         if !h.known {
-            break;
+            return Err(bad_cluster());
         }
-        let Some(size) = usize::try_from(h.size).ok() else { break };
-        let Some(end) = h.body.checked_add(size) else { break };
-        let Some(body) = cluster_body.get(h.body..end) else { break };
+        let size = usize::try_from(h.size).map_err(|_| bad_cluster())?;
+        let end = h.body.checked_add(size).ok_or_else(bad_cluster)?;
+        let body = cluster_body.get(h.body..end).ok_or_else(bad_cluster)?;
         i = end;
         match h.id {
             CLUSTER_TIMESTAMP => cluster_ts = uint(body),
             SIMPLE_BLOCK => {
-                if let Some((tc, text)) = parse_block_data(body, track) {
-                    raw.push((tc, None, text));
+                let (t, n) = vint(body, 0, false).ok_or_else(bad_cluster)?;
+                let frame = body.get(n..).ok_or_else(bad_cluster)?;
+                if frame.len() < 3 {
+                    return Err(bad_cluster());
+                }
+                if t == track {
+                    if let Some((tc, text)) = parse_block_data(body, track) {
+                        raw.push((tc, None, text));
+                    }
                 }
             }
             BLOCK_GROUP => {
@@ -467,19 +479,26 @@ pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> Vec<
                 let mut dur: Option<u64> = None;
                 let mut j = 0usize;
                 while j < body.len() {
-                    let Some(ch) = header(body, j) else { break };
+                    let ch = header(body, j).ok_or_else(bad_cluster)?;
                     if !ch.known {
-                        break;
+                        return Err(bad_cluster());
                     }
-                    let Some(csize) = usize::try_from(ch.size).ok() else { break };
-                    let Some(cend) = ch.body.checked_add(csize) else { break };
-                    let Some(cbody) = body.get(ch.body..cend) else { break };
+                    let csize = usize::try_from(ch.size).map_err(|_| bad_cluster())?;
+                    let cend = ch.body.checked_add(csize).ok_or_else(bad_cluster)?;
+                    let cbody = body.get(ch.body..cend).ok_or_else(bad_cluster)?;
                     j = cend;
                     match ch.id {
-                        BLOCK if block.is_none() => match vint(cbody, 0, false) {
-                            Some((t, _)) if t == track => block = Some(cbody),
-                            _ => break,
-                        },
+                        BLOCK if block.is_none() => {
+                            let (t, n) = vint(cbody, 0, false).ok_or_else(bad_cluster)?;
+                            if cbody.get(n..).is_none_or(|f| f.len() < 3) {
+                                return Err(bad_cluster());
+                            }
+                            if t == track {
+                                block = Some(cbody);
+                            } else {
+                                break;
+                            }
+                        }
                         BLOCK_DURATION => dur = Some(uint(cbody)),
                         _ => {}
                     }
@@ -493,7 +512,8 @@ pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> Vec<
             _ => {}
         }
     }
-    raw.into_iter()
+    Ok(raw
+        .into_iter()
         .map(|(tc, dur, text)| {
             let abs_ticks = if tc >= 0 {
                 cluster_ts.saturating_add(tc as u64)
@@ -506,7 +526,7 @@ pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> Vec<
                 text,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// The line stored at the cue position: `(cluster size vint length, BlockDuration ticks, text)`.
@@ -920,7 +940,7 @@ mod tests {
         // Positive timecode later in same cluster.
         cluster_body.extend(bg(13, 3200, 0, "Later line", Some(3550), false));
 
-        let blocks = parse_cluster_blocks(&cluster_body, 13, 0.001);
+        let blocks = parse_cluster_blocks(&cluster_body, 13, 0.001).unwrap();
         assert_eq!(blocks.len(), 4);
         let expect = [
             (9.75, Some(1.2), "Earlier line"),
@@ -940,13 +960,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_cluster_blocks_clamps_underflow_and_survives_extreme_timestamps_and_malformed_data() {
+    fn parse_cluster_blocks_clamps_underflow_and_rejects_corrupt_or_zero_gapped_bodies() {
         // Negative relative timecode larger than cluster_ts clamps to 0.0 (including i16::MIN).
         let mut underflow = Vec::new();
         underflow.extend(el(CLUSTER_TS_ID, &uint(100)));
+        // Valid Void (0xEC) filled with zero bytes must NOT trigger a false corruption error.
+        underflow.extend(el(&[0xEC], &[0u8; 32]));
         underflow.extend(el(SIMPLE_ID, &block_signed(13, -500, 0, "clamped")));
         underflow.extend(el(SIMPLE_ID, &block_signed(13, i16::MIN, 0, "min-i16")));
-        let blocks = parse_cluster_blocks(&underflow, 13, 0.001);
+        let blocks = parse_cluster_blocks(&underflow, 13, 0.001).unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].time, 0.0);
         assert_eq!(blocks[0].text, "clamped");
@@ -957,28 +979,48 @@ mod tests {
         let mut huge = Vec::new();
         huge.extend(el(CLUSTER_TS_ID, &u64::MAX.to_be_bytes()));
         huge.extend(el(SIMPLE_ID, &block_signed(13, i16::MAX, 0, "max")));
-        let blocks = parse_cluster_blocks(&huge, 13, 0.001);
+        let blocks = parse_cluster_blocks(&huge, 13, 0.001).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text, "max");
         assert!(blocks[0].time.is_finite());
 
-        // Malformed elements: truncated Block payload, unknown-size child, huge-size child.
-        let mut bad = Vec::new();
-        bad.extend(el(CLUSTER_TS_ID, &uint(1000)));
-        // Valid block first, then truncated 2-byte SimpleBlock payload (no flags byte), then huge size.
-        bad.extend(el(SIMPLE_ID, &block_signed(13, 10, 0, "ok")));
-        bad.extend(el(SIMPLE_ID, &[tvint(13), 0x00]));
-        bad.extend(el(GROUP_ID, &[0xA1, 0xFF, 0x00])); // unknown-size child inside BlockGroup
-        bad.extend_from_slice(SIMPLE_ID);
-        bad.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]); // huge size
-        let blocks = parse_cluster_blocks(&bad, 13, 0.001);
-        assert_eq!(blocks, vec![ClusterBlock { time: 1.01, duration: None, text: "ok".into() }]);
+        // Mid-cluster 0x00 hole (TorrServer partial piece) must return Err so it never caches.
+        let mut zero_gap = Vec::new();
+        zero_gap.extend(el(CLUSTER_TS_ID, &uint(1000)));
+        zero_gap.extend(el(SIMPLE_ID, &block_signed(1, 0, 0x80, "video")));
+        zero_gap.extend_from_slice(&[0u8; 64]);
+        assert!(parse_cluster_blocks(&zero_gap, 13, 0.001).is_err());
 
-        // Unknown-size child stops cleanly without panic.
+        // Truncated SimpleBlock payload (missing flags byte) -> Err.
+        let mut trunc_sb = Vec::new();
+        trunc_sb.extend(el(CLUSTER_TS_ID, &uint(1000)));
+        trunc_sb.extend(el(SIMPLE_ID, &[tvint(13), 0x00]));
+        assert!(parse_cluster_blocks(&trunc_sb, 13, 0.001).is_err());
+
+        // Zero-filled SimpleBlock body (invalid track vint 0x00) -> Err.
+        let mut zero_sb = Vec::new();
+        zero_sb.extend(el(CLUSTER_TS_ID, &uint(1000)));
+        zero_sb.extend(el(SIMPLE_ID, &[0u8; 16]));
+        assert!(parse_cluster_blocks(&zero_sb, 13, 0.001).is_err());
+
+        // Unknown-size child inside BlockGroup -> Err.
+        let mut bad_bg = Vec::new();
+        bad_bg.extend(el(CLUSTER_TS_ID, &uint(1000)));
+        bad_bg.extend(el(GROUP_ID, &[0xA1, 0xFF, 0x00]));
+        assert!(parse_cluster_blocks(&bad_bg, 13, 0.001).is_err());
+
+        // Huge/overflowing element size -> Err (no panic).
+        let mut huge_el = Vec::new();
+        huge_el.extend(el(CLUSTER_TS_ID, &uint(1000)));
+        huge_el.extend_from_slice(SIMPLE_ID);
+        huge_el.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+        assert!(parse_cluster_blocks(&huge_el, 13, 0.001).is_err());
+
+        // Unknown-size child at cluster level -> Err.
         let mut unk = Vec::new();
         unk.extend(el(CLUSTER_TS_ID, &uint(1000)));
         unk.extend_from_slice(&[0xA3, 0xFF, tvint(13), 0, 0, 0, b'x']);
-        assert!(parse_cluster_blocks(&unk, 13, 0.001).is_empty());
+        assert!(parse_cluster_blocks(&unk, 13, 0.001).is_err());
     }
 
     #[test]

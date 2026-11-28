@@ -213,6 +213,7 @@ mod tests {
             seg_data: 52,
             scale: 0.001,
             piece: 4 << 20,
+            file_size: Some(256 << 20),
             tracks: vec![rus, eng.clone()],
             cues_body: vec![],
         });
