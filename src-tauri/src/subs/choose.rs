@@ -72,6 +72,10 @@ async fn embedded_candidates(st: &Arc<AppState>, s: &Arc<Session>) -> (Vec<Candi
         Ok(i) => i,
         Err(e) => return (Vec::new(), vec![note("embedded", e)]),
     };
+    embedded_entries(&idx)
+}
+
+fn embedded_entries(idx: &embedded::Index) -> (Vec<CandidateEntry>, Vec<SourceNote>) {
     let (mut items, mut notes) = (Vec::new(), Vec::new());
     for t in mkv::pick_track(&idx.file.tracks) {
         let cues = if t.number == idx.track.number {
@@ -187,4 +191,43 @@ pub async fn select(st: &Arc<AppState>, s: &Arc<Session>, c: SubCandidate) -> Re
     let text = parse::decode(&bytes);
     let path = acquire::save_cache(s, &key, &text).await;
     acquire::install(st, s, kind, label, exact, key, path, text).await.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_entries_lists_matroska_v2_english_tracks_with_estimates() {
+        let eng = mkv::TextTrack { number: 13, name: String::new(), lang: "eng".into(), forced: false };
+        let rus = mkv::TextTrack { number: 12, name: "Netflix".into(), lang: "rus".into(), forced: false };
+        let cues: Vec<mkv::CueRef> = (0..25u64)
+            .map(|i| mkv::CueRef {
+                time: (i + 1) as f64 * 5.0,
+                duration: None,
+                cluster: i * (8 << 20),
+                rel: None,
+            })
+            .collect();
+        let file = Arc::new(embedded::File {
+            seg_data: 52,
+            scale: 0.001,
+            piece: 4 << 20,
+            tracks: vec![rus, eng.clone()],
+            cues_body: vec![],
+        });
+        let idx = embedded::Index { track: eng, cues, file };
+        let (items, notes) = embedded_entries(&idx);
+        assert!(notes.is_empty());
+        assert_eq!(items.len(), 1);
+        match &items[0].candidate {
+            SubCandidate::Embedded { track, title, cues, bytes } => {
+                assert_eq!(*track, 13);
+                assert_eq!(title, "ENG");
+                assert_eq!(*cues, Some(25));
+                assert_eq!(*bytes, Some(25 * (4 << 20)));
+            }
+            other => panic!("unexpected candidate: {other:?}"),
+        }
+    }
 }

@@ -13,7 +13,11 @@ use crate::{
 };
 use futures_util::stream::{self, StreamExt};
 use reqwest::header::RANGE;
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +28,12 @@ const WINDOW: u64 = 4096 + 7;
 const MAX_INFO: u64 = 4096;
 const MAX_TRACKS: u64 = 1 << 20;
 const MAX_CUES: u64 = 16 << 20;
+/// Upper bound on one Cluster read when `CueRelativePosition` is absent (Matroska v2).
+const MAX_CLUSTER: u64 = 32 << 20;
+/// Typical Cluster span used to estimate downloads when `CueRelativePosition` is absent.
+const EST_CLUSTER_BYTES: u64 = 2 << 20;
+/// Bounded per-load cache of parsed clusters, so multiple cues in one cluster share a single read.
+const CLUSTER_CACHE_CAP: usize = 16;
 /// TorrServer downloads a whole torrent piece per read; this is the usual size when it does not say.
 const PIECE_FALLBACK: u64 = 4 << 20;
 /// A plain HTTP source has no pieces: only the block itself is transferred.
@@ -69,9 +79,26 @@ pub fn track_label(t: &mkv::TextTrack) -> String {
 }
 
 fn elem_header(b: &[u8]) -> Result<(usize, u64), String> {
-    let (_, n) = mkv::vint(b, 0, true).ok_or("битый заголовок Matroska")?;
-    let (size, m) = mkv::vint(b, n, false).ok_or("битый размер элемента Matroska")?;
-    Ok((n + m, size))
+    let h = mkv::elem_header(b).ok_or("битый заголовок Matroska")?;
+    if !h.known {
+        return Err("неизвестный размер элемента Matroska".into());
+    }
+    Ok((h.body, h.size))
+}
+
+/// Validates a 16-byte Cluster header: must be a `CLUSTER` element with a known size `1..=MAX_CLUSTER`.
+fn cluster_header(b: &[u8]) -> Result<(usize, u64), String> {
+    let h = mkv::elem_header(b).ok_or("битый заголовок кластера Matroska")?;
+    if h.id != mkv::CLUSTER {
+        return Err("неожиданный элемент вместо кластера Matroska".into());
+    }
+    if !h.known {
+        return Err("неизвестный размер кластера Matroska".into());
+    }
+    if h.size == 0 || h.size > MAX_CLUSTER {
+        return Err(format!("неожиданный размер кластера Matroska: {}", h.size));
+    }
+    Ok((h.body, h.size))
 }
 
 async fn read_range(st: &AppState, src: &str, from: u64, len: u64) -> Result<Vec<u8>, String> {
@@ -168,9 +195,9 @@ async fn read_index(st: &Arc<AppState>, s: &Arc<Session>) -> Result<Index, Strin
         None => vec![],
     };
     let english = mkv::pick_track(&tracks);
-    let Some(best) = english.first().map(|t| t.number) else {
+    if english.is_empty() {
         return Err("в файле нет встроенных английских субтитров".into());
-    };
+    }
     let (at, _) = head.cues.ok_or("в файле нет индекса Cues")?;
     let cues_body = body_at(st, &s.src, at, &head_bytes, MAX_CUES).await?;
     let piece = if torrserver::target(&s.src).is_some() {
@@ -179,23 +206,60 @@ async fn read_index(st: &Arc<AppState>, s: &Arc<Session>) -> Result<Index, Strin
         PIECE_PLAIN
     };
     let file = Arc::new(File { seg_data: head.seg_data, scale, piece, tracks, cues_body });
-    let best = file.tracks.iter().find(|t| t.number == best).ok_or("в файле нет встроенных английских субтитров")?;
-    file.index(best)
-}
-
-/// Bytes one full load costs and bytes the part before `until` costs: one torrent piece per
-/// distinct piece the cue positions touch.
-pub fn estimate(cues: &[mkv::CueRef], from: usize, until: f64, piece: u64) -> (u64, u64) {
-    let piece = piece.max(1);
-    let (mut all, mut head): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
-    for c in cues.iter().skip(from) {
-        let p = (c.cluster + c.rel) / piece;
-        all.insert(p);
-        if c.time < until {
-            head.insert(p);
+    let mut last_err = "в файле нет встроенных английских субтитров".to_string();
+    for t in mkv::pick_track(&file.tracks) {
+        match file.index(t) {
+            Ok(idx) => return Ok(idx),
+            Err(e) => last_err = e,
         }
     }
-    (all.len() as u64 * piece, head.len() as u64 * piece)
+    Err(last_err)
+}
+
+/// Bytes one full load costs and bytes the part before `until` costs:
+/// - On piece-based sources (`piece > PIECE_PLAIN`), counts distinct pieces touched by each cue
+///   (`cluster + rel` for Matroska v4, or `[cluster, cluster + EST_CLUSTER_BYTES)` for Matroska v2).
+/// - On plain HTTP (`piece <= PIECE_PLAIN`), counts `piece` per distinct 4 KiB window for
+///   `rel: Some` and `EST_CLUSTER_BYTES` per distinct cluster for `rel: None`.
+pub fn estimate(cues: &[mkv::CueRef], from: usize, until: f64, piece: u64) -> (u64, u64) {
+    let piece = piece.max(1);
+    let (mut all_pieces, mut head_pieces): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
+    let (mut all_clusters, mut head_clusters): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
+    for c in cues.iter().skip(from) {
+        let in_head = c.time < until;
+        match c.rel {
+            Some(rel) => {
+                let p = c.cluster.saturating_add(rel) / piece;
+                all_pieces.insert(p);
+                if in_head {
+                    head_pieces.insert(p);
+                }
+            }
+            None if piece > PIECE_PLAIN => {
+                let first_p = c.cluster / piece;
+                let last_p = c.cluster.saturating_add(EST_CLUSTER_BYTES - 1) / piece;
+                for p in first_p..=last_p {
+                    all_pieces.insert(p);
+                    if in_head {
+                        head_pieces.insert(p);
+                    }
+                }
+            }
+            None => {
+                all_clusters.insert(c.cluster);
+                if in_head {
+                    head_clusters.insert(c.cluster);
+                }
+            }
+        }
+    }
+    let all_bytes = (all_pieces.len() as u64)
+        .saturating_mul(piece)
+        .saturating_add((all_clusters.len() as u64).saturating_mul(EST_CLUSTER_BYTES));
+    let head_bytes = (head_pieces.len() as u64)
+        .saturating_mul(piece)
+        .saturating_add((head_clusters.len() as u64).saturating_mul(EST_CLUSTER_BYTES));
+    (all_bytes, head_bytes)
 }
 
 /// Where the film may start: cues up to `HEAD_SECS` after the resume point, but not past the track.
@@ -345,17 +409,88 @@ fn next_strictly_later(cues: &[mkv::CueRef], i: usize) -> Option<f64> {
 }
 
 /// One fetched line: the text and the block's own duration when it carries one.
+#[derive(Debug, Clone, PartialEq)]
 struct Fetched {
     text: String,
     dur: Option<f64>,
 }
 
-/// The window read, and one exact re-read when the block is longer than the window.
-async fn fetch_once(st: &AppState, s: &Session, idx: &Index, cue: &mkv::CueRef) -> Result<Fetched, String> {
+type ClusterCell = Arc<tokio::sync::OnceCell<Arc<Vec<mkv::ClusterBlock>>>>;
+
+/// Bounded per-load LRU cache of parsed Cluster blocks keyed by Cluster offset. Using `OnceCell`
+/// per cluster coalesces concurrent buffered fetches of cues in the same cluster into one HTTP read
+/// without caching transient errors.
+struct ClusterCache {
+    cap: usize,
+    inner: std::sync::Mutex<ClusterCacheInner>,
+}
+
+struct ClusterCacheInner {
+    entries: HashMap<u64, ClusterCell>,
+    order: VecDeque<u64>,
+}
+
+impl ClusterCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            inner: std::sync::Mutex::new(ClusterCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn cell(&self, cluster: u64) -> ClusterCell {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(cell) = g.entries.get(&cluster).cloned() {
+            if let Some(pos) = g.order.iter().position(|k| *k == cluster) {
+                g.order.remove(pos);
+                g.order.push_back(cluster);
+            }
+            return cell;
+        }
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        g.entries.insert(cluster, cell.clone());
+        g.order.push_back(cluster);
+        while g.order.len() > self.cap {
+            if let Some(old) = g.order.pop_front() {
+                g.entries.remove(&old);
+            }
+        }
+        cell
+    }
+
+    async fn get_or_load<F, Fut>(&self, cluster: u64, loader: F) -> Result<Arc<Vec<mkv::ClusterBlock>>, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<mkv::ClusterBlock>, String>>,
+    {
+        let cell = self.cell(cluster);
+        cell.get_or_try_init(|| async move { loader().await.map(Arc::new) })
+            .await
+            .cloned()
+    }
+}
+
+/// Returns all blocks in `blocks` whose timestamp matches `cue_time` within half a tick.
+/// Simultaneous blocks at the same timestamp are all returned in cluster order; `parse_cues`
+/// deduplicates `(cluster, None, time_ticks)` to one `CueRef`, so lines are neither dropped nor duplicated.
+fn match_cluster_blocks(blocks: &[mkv::ClusterBlock], cue_time: f64, scale: f64) -> Vec<Fetched> {
+    let eps = (scale * 0.5).max(1e-9);
+    blocks
+        .iter()
+        .filter(|b| (b.time - cue_time).abs() <= eps)
+        .map(|b| Fetched { text: b.text.clone(), dur: b.duration })
+        .collect()
+}
+
+/// Fast path when `CueRelativePosition` is present: one 4 KiB window read, and one exact re-read
+/// when the block is longer than the window.
+async fn fetch_by_rel(st: &AppState, s: &Session, idx: &Index, cluster: u64, rel: u64) -> Result<Fetched, String> {
     let track = idx.track.number;
-    let base = cue
-        .cluster
-        .checked_add(cue.rel)
+    let base = cluster
+        .checked_add(rel)
         .ok_or_else(|| "смещение блока субтитров переполнено".to_string())?;
     let win_at = base
         .checked_add(5)
@@ -368,11 +503,10 @@ async fn fetch_once(st: &AppState, s: &Session, idx: &Index, cue: &mkv::CueRef) 
     let Some((l, total)) = mkv::block_span(&win, track) else {
         return Err("блок субтитров не найден".into());
     };
-    let exact_at = cue
-        .cluster
+    let exact_at = cluster
         .checked_add(4)
         .and_then(|v| v.checked_add(l as u64))
-        .and_then(|v| v.checked_add(cue.rel))
+        .and_then(|v| v.checked_add(rel))
         .ok_or_else(|| "смещение блока субтитров переполнено".to_string())?;
     let exact = read_range(st, &s.src, exact_at, total).await?;
     let Some((_, dur, text)) = mkv::block_in_window(&exact, track) else {
@@ -381,13 +515,78 @@ async fn fetch_once(st: &AppState, s: &Session, idx: &Index, cue: &mkv::CueRef) 
     Ok(Fetched { text, dur: dur.map(|d| d as f64 * idx.file.scale) })
 }
 
-async fn fetch(st: &AppState, s: &Session, idx: &Index, cue: &mkv::CueRef) -> Result<Fetched, String> {
+/// Reads the 16-byte Cluster header and body at `cluster`, then extracts all track blocks.
+async fn read_cluster_blocks(
+    st: &AppState,
+    s: &Session,
+    idx: &Index,
+    cluster: u64,
+) -> Result<Vec<mkv::ClusterBlock>, String> {
+    let hdr = read_range(st, &s.src, cluster, 16).await?;
+    let (hn, size) = cluster_header(&hdr)?;
+    let body = if let Some(slice) = usize::try_from(size)
+        .ok()
+        .and_then(|sz| hn.checked_add(sz))
+        .and_then(|end| hdr.get(hn..end))
+    {
+        slice.to_vec()
+    } else {
+        let body_at = cluster
+            .checked_add(hn as u64)
+            .ok_or_else(|| "смещение кластера Matroska переполнено".to_string())?;
+        let bytes = read_range(st, &s.src, body_at, size).await?;
+        if (bytes.len() as u64) < size {
+            return Err("неполный кластер Matroska".into());
+        }
+        bytes
+    };
+    Ok(mkv::parse_cluster_blocks(&body, idx.track.number, idx.file.scale))
+}
+
+/// Matroska v2 path when `CueRelativePosition` is absent: fetch and cache the Cluster, then match by time.
+async fn fetch_by_cluster(
+    st: &AppState,
+    s: &Session,
+    idx: &Index,
+    cache: &ClusterCache,
+    cue: &mkv::CueRef,
+) -> Result<Vec<Fetched>, String> {
+    let blocks = cache
+        .get_or_load(cue.cluster, || read_cluster_blocks(st, s, idx, cue.cluster))
+        .await?;
+    let matched = match_cluster_blocks(&blocks, cue.time, idx.file.scale);
+    if matched.is_empty() {
+        return Err("блок субтитров не найден".into());
+    }
+    Ok(matched)
+}
+
+async fn fetch_once(
+    st: &AppState,
+    s: &Session,
+    idx: &Index,
+    cache: &ClusterCache,
+    cue: &mkv::CueRef,
+) -> Result<Vec<Fetched>, String> {
+    match cue.rel {
+        Some(rel) => Ok(vec![fetch_by_rel(st, s, idx, cue.cluster, rel).await?]),
+        None => fetch_by_cluster(st, s, idx, cache, cue).await,
+    }
+}
+
+async fn fetch(
+    st: &AppState,
+    s: &Session,
+    idx: &Index,
+    cache: &ClusterCache,
+    cue: &mkv::CueRef,
+) -> Result<Vec<Fetched>, String> {
     let mut last = String::new();
     for attempt in 0..3u64 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(attempt)).await;
         }
-        match fetch_once(st, s, idx, cue).await {
+        match fetch_once(st, s, idx, cache, cue).await {
             Ok(f) => return Ok(f),
             Err(e) => last = e,
         }
@@ -395,21 +594,33 @@ async fn fetch(st: &AppState, s: &Session, idx: &Index, cue: &mkv::CueRef) -> Re
     Err(last)
 }
 
+fn push_fetched(buf: &mut Vec<RawCue>, cues: &[mkv::CueRef], i: usize, got: Vec<Fetched>) {
+    let cue = &cues[i];
+    let next_t = next_strictly_later(cues, i);
+    let single = got.len() == 1;
+    for item in got {
+        let dur = if single { cue.duration.or(item.dur) } else { item.dur.or(cue.duration) };
+        let end = cue_end(cue.time, dur, next_t);
+        buf.push(RawCue { start: cue.time, end, text: item.text });
+    }
+}
+
 /// Loads the track in time order: the head of the film first with a wider parallelism, the rest
 /// slower so the video stream keeps its bandwidth. Every batch of `annotate::BATCH` cues is stored.
 async fn load(st: Arc<AppState>, s: Arc<Session>, idx: Arc<Index>, from: usize, head: f64, mut state: EmbeddedState, token: CancellationToken) {
     let split = (from..idx.cues.len()).find(|i| idx.cues[*i].time >= head).unwrap_or(idx.cues.len());
+    let cache = Arc::new(ClusterCache::new(CLUSTER_CACHE_CAP));
     let (mut buf, mut first) = (Vec::new(), true);
     let mut next_cue = from as u32;
     for (range, width) in [((from, split), 8usize), ((split, idx.cues.len()), 4usize)] {
         if range.0 >= range.1 {
             continue;
         }
-        let (st2, s2, idx2) = (st.clone(), s.clone(), idx.clone());
+        let (st2, s2, idx2, cache2) = (st.clone(), s.clone(), idx.clone(), cache.clone());
         let mut lines = stream::iter(range.0..range.1)
             .map(move |i| {
-                let (st, s, idx) = (st2.clone(), s2.clone(), idx2.clone());
-                async move { (i, fetch(&st, &s, &idx, &idx.cues[i]).await) }
+                let (st, s, idx, cache) = (st2.clone(), s2.clone(), idx2.clone(), cache2.clone());
+                async move { (i, fetch(&st, &s, &idx, &cache, &idx.cues[i]).await) }
             })
             .buffered(width);
         loop {
@@ -427,9 +638,7 @@ async fn load(st: Arc<AppState>, s: Arc<Session>, idx: Arc<Index>, from: usize, 
                     return;
                 }
             };
-            let cue = &idx.cues[i];
-            let end = cue_end(cue.time, cue.duration.or(got.dur), next_strictly_later(&idx.cues, i));
-            buf.push(RawCue { start: cue.time, end, text: got.text });
+            push_fetched(&mut buf, &idx.cues, i, got);
             next_cue = (i + 1) as u32;
             state.loaded_until = idx.cues.get(i + 1).map(|c| c.time).unwrap_or(head);
             // A full batch, the end of the head (the film may start), or the end of the track.
@@ -556,7 +765,11 @@ mod tests {
     use super::*;
 
     fn cue(time: f64, cluster: u64, rel: u64) -> mkv::CueRef {
-        mkv::CueRef { time, duration: None, cluster, rel }
+        mkv::CueRef { time, duration: None, cluster, rel: Some(rel) }
+    }
+
+    fn cue_v2(time: f64, cluster: u64) -> mkv::CueRef {
+        mkv::CueRef { time, duration: None, cluster, rel: None }
     }
 
     #[test]
@@ -566,6 +779,191 @@ mod tests {
         assert_eq!(estimate(&cues, 0, 3.5, 4096), (4096 * 3, 4096 * 2));
         assert_eq!(estimate(&cues, 2, 10.0, 4096), (4096 * 2, 4096 * 2));
         assert_eq!(estimate(&[], 0, 10.0, 4096), (0, 0));
+    }
+
+    #[test]
+    fn estimate_v2_counts_piece_spans_and_plain_http_clusters() {
+        let mib = 1u64 << 20;
+        let piece_4m = 4 * mib;
+        // Cluster at 0 stays inside piece 0; cluster at 2 MiB stays inside piece 0 ([2M, 4M-1]);
+        // cluster at 3 MiB straddles pieces 0 and 1; duplicate cluster at 3 MiB does not double-count;
+        // cluster at 12 MiB sits in piece 3.
+        let cues = vec![
+            cue_v2(1.0, 0),
+            cue_v2(2.0, 2 * mib),
+            cue_v2(3.0, 3 * mib),
+            cue_v2(4.0, 3 * mib),
+            cue_v2(10.0, 12 * mib),
+        ];
+        assert_eq!(estimate(&cues, 0, 5.0, piece_4m), (3 * piece_4m, 2 * piece_4m));
+        assert_eq!(estimate(&cues, 4, 20.0, piece_4m), (piece_4m, piece_4m));
+
+        // With 1 MiB pieces, a 2 MiB cluster at 0 touches exactly pieces 0 and 1 (2 MiB, not 3 MiB).
+        assert_eq!(estimate(&[cue_v2(1.0, 0)], 0, 5.0, mib), (2 * mib, 2 * mib));
+
+        // Plain HTTP counts EST_CLUSTER_BYTES once per distinct rel: None cluster.
+        assert_eq!(
+            estimate(&cues, 0, 5.0, PIECE_PLAIN),
+            (4 * EST_CLUSTER_BYTES, 3 * EST_CLUSTER_BYTES)
+        );
+        assert_eq!(estimate(&cues, 2, 5.0, PIECE_PLAIN), (2 * EST_CLUSTER_BYTES, EST_CLUSTER_BYTES));
+
+        // Near u64::MAX must not overflow or panic.
+        let _ = estimate(&[cue_v2(1.0, u64::MAX - 10)], 0, 5.0, piece_4m);
+        let _ = estimate(&[cue(1.0, u64::MAX - 10, 100)], 0, 5.0, piece_4m);
+    }
+
+    #[test]
+    fn cluster_header_validates_id_known_and_bounds() {
+        // Real Breaking Bad S01E01 first cluster header: ID 0x1F43B675, 3-byte size = 1_501_666.
+        let real = [0x1F, 0x43, 0xB6, 0x75, 0x36, 0xE9, 0xE2, 0xE7, 0x83, 0x01, 0x0C, 0xFC];
+        assert_eq!(cluster_header(&real), Ok((7, 1_501_666)));
+
+        // Exact MAX_CLUSTER (32 MiB = 0x0200_0000) encoded as 4-byte EBML size: 0x12 0x00 0x00 0x00.
+        let at_max = [0x1F, 0x43, 0xB6, 0x75, 0x12, 0x00, 0x00, 0x00];
+        assert_eq!(cluster_header(&at_max), Ok((8, MAX_CLUSTER)));
+
+        // MAX_CLUSTER + 1 -> rejected.
+        let over_max = [0x1F, 0x43, 0xB6, 0x75, 0x12, 0x00, 0x00, 0x01];
+        assert!(cluster_header(&over_max).is_err());
+
+        // Zero size (0x80) -> rejected.
+        let zero = [0x1F, 0x43, 0xB6, 0x75, 0x80];
+        assert!(cluster_header(&zero).is_err());
+
+        // Unknown sizes (1-byte 0xFF, 3-byte 0x3FFFFF, 8-byte 0x01FFFFFFFFFFFFFF) -> rejected even
+        // when numeric value is <= MAX_CLUSTER.
+        assert!(cluster_header(&[0x1F, 0x43, 0xB6, 0x75, 0xFF]).is_err());
+        assert!(cluster_header(&[0x1F, 0x43, 0xB6, 0x75, 0x3F, 0xFF, 0xFF]).is_err());
+        assert!(cluster_header(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+
+        // Wrong element ID (INFO 0x1549A966) -> rejected.
+        assert!(cluster_header(&[0x15, 0x49, 0xA9, 0x66, 0x90]).is_err());
+
+        // Malformed / truncated / all-zero headers -> rejected.
+        assert!(cluster_header(&[]).is_err());
+        assert!(cluster_header(&[0u8; 16]).is_err());
+        assert!(cluster_header(&[0x1F, 0x43, 0xB6, 0x75, 0x01, 0x00]).is_err());
+    }
+
+    #[test]
+    fn match_cluster_blocks_handles_multi_cue_and_simultaneous_cues_without_drops_or_dups() {
+        let scale = 0.001;
+        let blocks = vec![
+            mkv::ClusterBlock { time: 1234.0 * scale, duration: Some(1.0), text: "First".into() },
+            mkv::ClusterBlock { time: 1235.0 * scale, duration: Some(1.0), text: "Adjacent tick".into() },
+            mkv::ClusterBlock { time: 10.0, duration: Some(1.5), text: "Top sign".into() },
+            mkv::ClusterBlock { time: 10.0, duration: Some(2.5), text: "Bottom speech".into() },
+            mkv::ClusterBlock { time: 14.5, duration: None, text: "After".into() },
+        ];
+
+        // Exact-tick match tolerates float representation error without grabbing adjacent ticks.
+        assert_eq!(
+            match_cluster_blocks(&blocks, 1.234, scale),
+            vec![Fetched { text: "First".into(), dur: Some(1.0) }]
+        );
+        assert_eq!(
+            match_cluster_blocks(&blocks, 1.235, scale),
+            vec![Fetched { text: "Adjacent tick".into(), dur: Some(1.0) }]
+        );
+
+        // Simultaneous blocks at 10.0 are both returned with their own durations.
+        let sim = match_cluster_blocks(&blocks, 10.0, scale);
+        assert_eq!(
+            sim,
+            vec![
+                Fetched { text: "Top sign".into(), dur: Some(1.5) },
+                Fetched { text: "Bottom speech".into(), dur: Some(2.5) },
+            ]
+        );
+        assert!(match_cluster_blocks(&blocks, 99.0, scale).is_empty());
+
+        // Pushing multi-cue and simultaneous results builds exact RawCues without drops/dups.
+        let cues = vec![cue_v2(1.234, 100), cue_v2(10.0, 100), cue_v2(14.5, 100)];
+        let mut out = Vec::new();
+        for (i, c) in cues.iter().enumerate() {
+            let got = match_cluster_blocks(&blocks, c.time, scale);
+            push_fetched(&mut out, &cues, i, got);
+        }
+        assert_eq!(out.len(), 4);
+        assert_eq!((out[0].text.as_str(), out[0].start, out[0].end), ("First", 1.234, 2.234));
+        assert_eq!((out[1].text.as_str(), out[1].start, out[1].end), ("Top sign", 10.0, 11.5));
+        assert_eq!((out[2].text.as_str(), out[2].start, out[2].end), ("Bottom speech", 10.0, 12.5));
+        assert_eq!((out[3].text.as_str(), out[3].start, out[3].end), ("After", 14.5, 19.5));
+    }
+
+    #[tokio::test]
+    async fn cluster_cache_coalesces_concurrent_loads_retries_errors_and_bounds_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Arc::new(ClusterCache::new(2));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Notify::new());
+
+        // Two concurrent reads for cluster 100 coalesce into one loader call.
+        let (c1, c2) = (cache.clone(), cache.clone());
+        let (l1, l2) = (loads.clone(), loads.clone());
+        let (b1, b2) = (barrier.clone(), barrier.clone());
+        let f1 = async move {
+            c1.get_or_load(100, || async move {
+                l1.fetch_add(1, Ordering::SeqCst);
+                b1.notified().await;
+                Ok(vec![mkv::ClusterBlock { time: 1.0, duration: None, text: "A".into() }])
+            })
+            .await
+        };
+        let f2 = async move {
+            tokio::task::yield_now().await;
+            b2.notify_one();
+            c2.get_or_load(100, || async move {
+                l2.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            })
+            .await
+        };
+        let (r1, r2) = tokio::join!(f1, f2);
+        assert_eq!(r1.unwrap()[0].text, "A");
+        assert_eq!(r2.unwrap()[0].text, "A");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Transient error on cluster 200 is NOT cached; retry succeeds.
+        let err = cache
+            .get_or_load(200, || async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Err("transient".into())
+            })
+            .await;
+        assert!(err.is_err());
+        let ok = cache
+            .get_or_load(200, || async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![mkv::ClusterBlock { time: 2.0, duration: None, text: "B".into() }])
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok[0].text, "B");
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+
+        // Touch 100 (LRU refresh so 200 is oldest), then load 300 -> 200 evicted, 100 kept.
+        let hit = cache
+            .get_or_load(100, || async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Err("must hit cache".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(hit[0].text, "A");
+        let c300 = cache
+            .get_or_load(300, || async {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![mkv::ClusterBlock { time: 3.0, duration: None, text: "C".into() }])
+            })
+            .await
+            .unwrap();
+        assert_eq!(c300[0].text, "C");
+        assert_eq!(cache.inner.lock().unwrap().entries.len(), 2);
+        assert!(cache.inner.lock().unwrap().entries.contains_key(&100));
+        assert!(cache.inner.lock().unwrap().entries.contains_key(&300));
+        assert!(!cache.inner.lock().unwrap().entries.contains_key(&200));
     }
 
     #[test]
@@ -657,5 +1055,106 @@ mod tests {
         assert!(owned);
         assert_eq!(stored, 1);
         assert_eq!(status_for_stored("m1", stored).state, "ready");
+    }
+
+    /// Manual read-only smoke test against a live HTTP MKV stream:
+    /// `SMARTSUBS_MKV_SMOKE_URL="http://localhost:8090/stream/..." cargo test --manifest-path src-tauri/Cargo.toml live_mkv_stream_reads_cues_and_lines -- --ignored --nocapture`
+    #[ignore = "requires SMARTSUBS_MKV_SMOKE_URL pointing to a live HTTP MKV stream"]
+    #[tokio::test]
+    async fn live_mkv_stream_reads_cues_and_lines() {
+        let url = std::env::var("SMARTSUBS_MKV_SMOKE_URL").expect("set SMARTSUBS_MKV_SMOKE_URL");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let range = |from: u64, len: u64| {
+            let http = http.clone();
+            let url = url.clone();
+            async move {
+                let to = from + len.max(1) - 1;
+                let r = http
+                    .get(&url)
+                    .header(RANGE, format!("bytes={from}-{to}"))
+                    .timeout(Duration::from_secs(60))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+                super::super::sidecar::read_bounded(r, len.max(1) as usize).await.unwrap()
+            }
+        };
+        let head_bytes = range(0, 64 * 1024).await;
+        let mut head = mkv::parse_head(&head_bytes).unwrap();
+        let body_at = |at: u64, max: u64| {
+            let head_bytes = head_bytes.clone();
+            async move {
+                if let Some(buf) = usize::try_from(at).ok().and_then(|o| head_bytes.get(o..)) {
+                    if let Ok((hn, size)) = elem_header(buf) {
+                        if size > 0 && size <= max {
+                            if let Some(body) = buf.get(hn..hn + size as usize) {
+                                return body.to_vec();
+                            }
+                        }
+                    }
+                }
+                let hdr = range(at, 16).await;
+                let (hn, size) = elem_header(&hdr).unwrap();
+                assert!(size > 0 && size <= max);
+                range(at + hn as u64, size).await
+            }
+        };
+        if head.cues.is_none() {
+            if let Some(more) = head.more {
+                let body = body_at(more, MAX_INFO).await;
+                mkv::merge_seek_head(&mut head, &body);
+            }
+        }
+        let scale = match head.info {
+            Some((at, _)) => mkv::parse_scale(&body_at(at, MAX_INFO).await),
+            None => mkv::parse_scale(&[]),
+        };
+        let tracks = mkv::parse_tracks(&body_at(head.tracks.unwrap().0, MAX_TRACKS).await);
+        let picked = mkv::pick_track(&tracks);
+        let track = picked[0];
+        let cues_body = body_at(head.cues.unwrap().0, MAX_CUES).await;
+        let cues = mkv::parse_cues(&cues_body, head.seg_data, track.number, scale);
+        assert!(cues.len() >= 20, "expected >= 20 cues, got {}", cues.len());
+        let (est_all, est_head) = estimate(&cues, 0, HEAD_SECS, PIECE_FALLBACK);
+        eprintln!(
+            "track #{} ({}) cues={} rel_none={} est_all={}MiB est_head={}MiB",
+            track.number,
+            track_label(track),
+            cues.len(),
+            cues.iter().filter(|c| c.rel.is_none()).count(),
+            est_all >> 20,
+            est_head >> 20
+        );
+
+        let cache = ClusterCache::new(CLUSTER_CACHE_CAP);
+        let mut extracted = Vec::new();
+        for c in cues.iter().take(10) {
+            if c.rel.is_some() {
+                continue;
+            }
+            let hdr = range(c.cluster, 16).await;
+            let Ok((hn, size)) = cluster_header(&hdr) else {
+                eprintln!("skipping uncached/non-cluster piece at {}", c.cluster);
+                continue;
+            };
+            let blocks = cache
+                .get_or_load(c.cluster, || async {
+                    let body = range(c.cluster + hn as u64, size).await;
+                    Ok(mkv::parse_cluster_blocks(&body, track.number, scale))
+                })
+                .await
+                .unwrap();
+            let matched = match_cluster_blocks(&blocks, c.time, scale);
+            assert!(!matched.is_empty(), "cue at {}s not matched in cluster {}", c.time, c.cluster);
+            for m in matched {
+                eprintln!("  [{:.3}s dur={:?}] {}", c.time, m.dur, m.text.replace('\r', "").replace('\n', " / "));
+                extracted.push(m);
+            }
+            if extracted.len() >= 4 {
+                break;
+            }
+        }
+        assert!(!extracted.is_empty(), "expected at least one extracted line");
     }
 }

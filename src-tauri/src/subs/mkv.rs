@@ -19,7 +19,8 @@ const INFO: u64 = 0x1549_A966;
 const TIMESTAMP_SCALE: u64 = 0x2AD7_B1;
 const TRACKS: u64 = 0x1654_AE6B;
 const CUES: u64 = 0x1C53_BB6B;
-const CLUSTER: u64 = 0x1F43_B675;
+pub const CLUSTER: u64 = 0x1F43_B675;
+const CLUSTER_TIMESTAMP: u64 = 0xE7;
 // TrackEntry.
 const TRACK_ENTRY: u64 = 0xAE;
 const TRACK_NUMBER: u64 = 0xD7;
@@ -80,8 +81,27 @@ pub struct CueRef {
     pub duration: Option<f64>,
     /// Absolute offset of the Cluster element holding the block.
     pub cluster: u64,
-    /// Block offset from the Cluster data start (`cluster + 4 + size vint`).
-    pub rel: u64,
+    /// Block offset from the Cluster data start (`cluster + 4 + size vint`), absent in Matroska v2.
+    pub rel: Option<u64>,
+}
+
+/// One non-laced text block extracted from a Matroska Cluster body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterBlock {
+    pub time: f64,
+    pub duration: Option<f64>,
+    pub text: String,
+}
+
+/// Parsed EBML element header at offset 0 of a slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElemHeader {
+    pub id: u64,
+    /// Offset of the first body byte (header byte length).
+    pub body: usize,
+    pub size: u64,
+    /// `false` when the EBML size is all-ones ("unknown").
+    pub known: bool,
 }
 
 /// Reads an EBML variable-length integer at `b[i]`. `keep_marker` keeps the length marker bits,
@@ -108,20 +128,17 @@ fn unknown_size(v: u64, len: usize) -> bool {
     v == (1u64 << (7 * len)) - 1
 }
 
-struct Header {
-    id: u64,
-    /// Offset of the first body byte.
-    body: usize,
-    size: u64,
-    known: bool,
-}
-
-fn header(b: &[u8], i: usize) -> Option<Header> {
+fn header(b: &[u8], i: usize) -> Option<ElemHeader> {
     let (id, n) = vint(b, i, true)?;
     let size_at = i.checked_add(n)?;
     let (size, m) = vint(b, size_at, false)?;
     let body = size_at.checked_add(m)?;
-    Some(Header { id, body, size, known: !unknown_size(size, m) })
+    Some(ElemHeader { id, body, size, known: !unknown_size(size, m) })
+}
+
+/// Parses an EBML element header at the start of `b`.
+pub fn elem_header(b: &[u8]) -> Option<ElemHeader> {
+    header(b, 0)
 }
 
 /// Complete child elements of `b` as `(id, body)`; walking stops at a truncated or unknown-size one.
@@ -292,35 +309,45 @@ pub fn pick_track(tracks: &[TextTrack]) -> Vec<&TextTrack> {
     plain
 }
 
-/// Every cue of `track` that names both a cluster and a relative position, sorted by time.
+/// Every cue of `track` that names a cluster (with or without `CueRelativePosition`), sorted by time.
 pub fn parse_cues(cues_body: &[u8], seg_data: u64, track: u64, scale: f64) -> Vec<CueRef> {
-    let mut out: Vec<CueRef> = vec![];
+    let mut out: Vec<(u64, CueRef)> = vec![];
     for (id, body) in kids(cues_body) {
         if id != CUE_POINT {
             continue;
         }
         let k = kids(body);
-        let Some(time) = k.iter().find(|(i, _)| *i == CUE_TIME).map(|(_, b)| uint(b)) else { continue };
+        let Some(time_ticks) = k.iter().find(|(i, _)| *i == CUE_TIME).map(|(_, b)| uint(b)) else { continue };
         for (_, positions) in k.iter().filter(|(i, _)| *i == CUE_TRACK_POSITIONS) {
             let p = kids(positions);
             let get = |want: u64| p.iter().find(|(i, _)| *i == want).map(|(_, b)| uint(b));
             if get(CUE_TRACK) != Some(track) {
                 continue;
             }
-            let (Some(cluster), Some(rel)) = (get(CUE_CLUSTER_POSITION), get(CUE_RELATIVE_POSITION)) else { continue };
+            let Some(cluster) = get(CUE_CLUSTER_POSITION) else { continue };
             let Some(abs_cluster) = seg_data.checked_add(cluster) else { continue };
-            out.push(CueRef {
-                time: time as f64 * scale,
-                duration: get(CUE_DURATION).map(|d| d as f64 * scale),
-                cluster: abs_cluster,
-                rel,
-            });
+            let rel = get(CUE_RELATIVE_POSITION);
+            out.push((
+                time_ticks,
+                CueRef {
+                    time: time_ticks as f64 * scale,
+                    duration: get(CUE_DURATION).map(|d| d as f64 * scale),
+                    cluster: abs_cluster,
+                    rel,
+                },
+            ));
         }
     }
-    out.sort_by(|a, b| a.time.total_cmp(&b.time));
-    let mut seen = HashSet::new();
-    out.retain(|c| seen.insert((c.cluster, c.rel)));
-    out
+    out.sort_by(|a, b| a.1.time.total_cmp(&b.1.time).then_with(|| a.0.cmp(&b.0)));
+    let mut seen: HashSet<(u64, Option<u64>, Option<u64>)> = HashSet::new();
+    out.retain(|(ticks, c)| {
+        let key = match c.rel {
+            Some(r) => (c.cluster, Some(r), None),
+            None => (c.cluster, None, Some(*ticks)),
+        };
+        seen.insert(key)
+    });
+    out.into_iter().map(|(_, c)| c).collect()
 }
 
 struct Located<'a> {
@@ -396,6 +423,92 @@ pub fn block_span(win: &[u8], track: u64) -> Option<(usize, u64)> {
     Some((e.l, e.total))
 }
 
+/// Parses a Matroska Block / SimpleBlock payload for `track`, rejecting laced or truncated blocks.
+fn parse_block_data(block: &[u8], track: u64) -> Option<(i16, String)> {
+    let (t, n) = vint(block, 0, false)?;
+    if t != track {
+        return None;
+    }
+    let frame = block.get(n..)?;
+    // 2 bytes of signed big-endian relative timecode, then the flags byte (bits 1-2 = lacing).
+    let flags = *frame.get(2)?;
+    if flags & 0x06 != 0 {
+        return None;
+    }
+    let tc = i16::from_be_bytes([frame[0], frame[1]]);
+    Some((tc, String::from_utf8_lossy(&frame[3..]).into_owned()))
+}
+
+/// Extracts every non-laced block of `track` from a Cluster body, skipping other tracks by element
+/// headers. Absolute timestamps combine Cluster `Timestamp` (`0xE7`) with each block's signed `i16`
+/// relative timecode without overflow.
+pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> Vec<ClusterBlock> {
+    let mut cluster_ts: u64 = 0;
+    let mut raw: Vec<(i16, Option<u64>, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < cluster_body.len() {
+        let Some(h) = header(cluster_body, i) else { break };
+        if !h.known {
+            break;
+        }
+        let Some(size) = usize::try_from(h.size).ok() else { break };
+        let Some(end) = h.body.checked_add(size) else { break };
+        let Some(body) = cluster_body.get(h.body..end) else { break };
+        i = end;
+        match h.id {
+            CLUSTER_TIMESTAMP => cluster_ts = uint(body),
+            SIMPLE_BLOCK => {
+                if let Some((tc, text)) = parse_block_data(body, track) {
+                    raw.push((tc, None, text));
+                }
+            }
+            BLOCK_GROUP => {
+                let mut block: Option<&[u8]> = None;
+                let mut dur: Option<u64> = None;
+                let mut j = 0usize;
+                while j < body.len() {
+                    let Some(ch) = header(body, j) else { break };
+                    if !ch.known {
+                        break;
+                    }
+                    let Some(csize) = usize::try_from(ch.size).ok() else { break };
+                    let Some(cend) = ch.body.checked_add(csize) else { break };
+                    let Some(cbody) = body.get(ch.body..cend) else { break };
+                    j = cend;
+                    match ch.id {
+                        BLOCK if block.is_none() => match vint(cbody, 0, false) {
+                            Some((t, _)) if t == track => block = Some(cbody),
+                            _ => break,
+                        },
+                        BLOCK_DURATION => dur = Some(uint(cbody)),
+                        _ => {}
+                    }
+                }
+                if let Some(b) = block {
+                    if let Some((tc, text)) = parse_block_data(b, track) {
+                        raw.push((tc, dur, text));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    raw.into_iter()
+        .map(|(tc, dur, text)| {
+            let abs_ticks = if tc >= 0 {
+                cluster_ts.saturating_add(tc as u64)
+            } else {
+                cluster_ts.saturating_sub(tc.unsigned_abs() as u64)
+            };
+            ClusterBlock {
+                time: abs_ticks as f64 * scale,
+                duration: dur.map(|d| d as f64 * scale),
+                text,
+            }
+        })
+        .collect()
+}
+
 /// The line stored at the cue position: `(cluster size vint length, BlockDuration ticks, text)`.
 pub fn block_in_window(win: &[u8], track: u64) -> Option<(usize, Option<u64>, String)> {
     let e = locate(win, track)?;
@@ -408,16 +521,8 @@ pub fn block_in_window(win: &[u8], track: u64) -> Option<(usize, Option<u64>, St
     } else {
         (body, None)
     };
-    let (t, n) = vint(block, 0, false)?;
-    if t != track {
-        return None;
-    }
-    let frame = block.get(n..)?;
-    // 2 bytes of timecode, then the flags byte: lacing means more than one line.
-    if *frame.get(2)? & 0x06 != 0 {
-        return None;
-    }
-    Some((e.l, duration, String::from_utf8_lossy(&frame[3..]).into_owned()))
+    let (_, text) = parse_block_data(block, track)?;
+    Some((e.l, duration, text))
 }
 
 #[cfg(test)]
@@ -449,6 +554,7 @@ mod tests {
     const REL_POS: &[u8] = &[0xF0];
     const DUR_ID: &[u8] = &[0xB2];
     const CLUSTER_ID: &[u8] = &[0x1F, 0x43, 0xB6, 0x75];
+    const CLUSTER_TS_ID: &[u8] = &[0xE7];
     const GROUP_ID: &[u8] = &[0xA0];
     const BLOCK_ID: &[u8] = &[0xA1];
     const BLOCK_DUR_ID: &[u8] = &[0x9B];
@@ -484,6 +590,15 @@ mod tests {
 
     fn tvint(n: u64) -> u8 {
         0x80 | n as u8
+    }
+
+    /// A text block: track vint, 2-byte signed big-endian timecode, flags, then the line.
+    fn block_signed(track: u64, tc: i16, flags: u8, text: &str) -> Vec<u8> {
+        let mut b = vec![tvint(track)];
+        b.extend(tc.to_be_bytes());
+        b.push(flags);
+        b.extend_from_slice(text.as_bytes());
+        b
     }
 
     /// A text block: track vint, 2-byte timecode, flags, then the line.
@@ -579,7 +694,7 @@ mod tests {
             point(1000, 3, cluster1_at, Some(rel1), Some(1000)),
             point(5000, 3, cluster2_at, Some(rel2), None),
             point(2000, 1, cluster1_at, Some(0), None),
-            // No CueRelativePosition: the block cannot be found without a second read.
+            // Matroska v2 cue without CueRelativePosition: kept with rel = None.
             point(3000, 3, cluster1_at, None, None),
         ]
         .concat();
@@ -654,20 +769,24 @@ mod tests {
         let at = head.cues.unwrap().0 as usize;
         let body = &f.bytes[at + 5..];
         let cues = parse_cues(body, f.seg_data, 3, 0.001);
-        assert_eq!(cues.len(), 2);
+        assert_eq!(cues.len(), 3);
         assert_eq!(cues[0].time, 1.0);
         assert_eq!(cues[0].duration, Some(1.0));
         assert_eq!(cues[0].cluster, f.seg_data + f.cluster1 as u64);
-        assert_eq!(cues[0].rel, f.rel1 as u64);
-        assert_eq!(cues[1].time, 5.0);
+        assert_eq!(cues[0].rel, Some(f.rel1 as u64));
+        assert_eq!(cues[1].time, 3.0);
         assert_eq!(cues[1].duration, None);
-        assert_eq!(cues[1].cluster, f.seg_data + f.cluster2 as u64);
-        assert_eq!(cues[1].rel, f.rel2 as u64);
+        assert_eq!(cues[1].cluster, f.seg_data + f.cluster1 as u64);
+        assert_eq!(cues[1].rel, None);
+        assert_eq!(cues[2].time, 5.0);
+        assert_eq!(cues[2].duration, None);
+        assert_eq!(cues[2].cluster, f.seg_data + f.cluster2 as u64);
+        assert_eq!(cues[2].rel, Some(f.rel2 as u64));
         // No cue of the video track got through.
         let video = parse_cues(body, f.seg_data, 1, 0.001);
         assert_eq!(video.len(), 1);
         assert_eq!(video[0].time, 2.0);
-        assert_eq!(video[0].rel, 0);
+        assert_eq!(video[0].rel, Some(0));
     }
 
     #[test]
@@ -679,7 +798,7 @@ mod tests {
             parse_cues(&f.bytes[at + 5..], f.seg_data, 3, 0.001)
         };
         let cue = &cues[0];
-        let base = (cue.cluster + cue.rel) as usize;
+        let base = (cue.cluster + cue.rel.unwrap()) as usize;
         let win = &f.bytes[base + 5..(base + 12 + 4096).min(f.bytes.len())];
         assert_eq!(block_in_window(win, 3), Some((8, Some(1500), "Hello".to_string())));
         assert_eq!(block_span(win, 3), Some((8, block_span_len(&f, &cues[0]))));
@@ -692,7 +811,7 @@ mod tests {
 
     /// Total bytes of the track-3 block element of `cue`, read straight from its header.
     fn block_span_len(f: &File, cue: &CueRef) -> u64 {
-        let at = (cue.cluster + cue.rel) as usize + 12;
+        let at = (cue.cluster + cue.rel.unwrap()) as usize + 12;
         let (_, n) = vint(&f.bytes, at, true).unwrap();
         let (size, m) = vint(&f.bytes, at + n, false).unwrap();
         (n + m) as u64 + size
@@ -706,7 +825,7 @@ mod tests {
             let at = head.cues.unwrap().0 as usize;
             parse_cues(&f.bytes[at + 5..], f.seg_data, 3, 0.001)
         };
-        let base = (cues[0].cluster + cues[0].rel) as usize;
+        let base = (cues[0].cluster + cues[0].rel.unwrap()) as usize;
         // Only the first 10 bytes of the element: header and block header, no text.
         let win = &f.bytes[base + 5..base + 12 + 10];
         assert_eq!(block_in_window(win, 3), None);
@@ -720,6 +839,171 @@ mod tests {
         let mut win = vec![0u8; 7];
         win.extend(el(GROUP_ID, &body));
         assert_eq!(block_in_window(&win, 3), None);
+    }
+
+    #[test]
+    fn v2_cues_without_rel_keep_distinct_times_and_dedup_same_time_in_cluster() {
+        let point = |time: u64, track: u64, cluster_at: u64, rel: Option<u64>| {
+            let mut pos = vec![el(TRACK_ID, &uint(track)), el(CLUSTER_POS, &uint(cluster_at))];
+            if let Some(r) = rel {
+                pos.push(el(REL_POS, &uint(r)));
+            }
+            el(POINT_ID, &[el(TIME_ID, &uint(time)), el(POS_ID, &pos.concat())].concat())
+        };
+        let cues_body = [
+            // Out of order, multiple distinct cues in the same cluster (200), plus a duplicate
+            // simultaneous entry at 1500 ms and cues in another cluster (500).
+            point(2500, 13, 200, None),
+            point(1500, 13, 200, None),
+            point(1500, 13, 200, None),
+            point(4000, 13, 500, None),
+            // Same timestamp as above in a different cluster is distinct.
+            point(1500, 13, 500, None),
+            // Different track ignored.
+            point(1000, 1, 200, None),
+            // v4 cues in the same cluster at same timestamp but distinct rel stay separate;
+            // duplicate (cluster, Some(rel)) is deduped.
+            point(6000, 13, 900, Some(10)),
+            point(6000, 13, 900, Some(40)),
+            point(6000, 13, 900, Some(10)),
+        ]
+        .concat();
+
+        let cues = parse_cues(&cues_body, 52, 13, 0.001);
+        assert_eq!(
+            cues,
+            vec![
+                CueRef { time: 1.5, duration: None, cluster: 252, rel: None },
+                CueRef { time: 1.5, duration: None, cluster: 552, rel: None },
+                CueRef { time: 2.5, duration: None, cluster: 252, rel: None },
+                CueRef { time: 4.0, duration: None, cluster: 552, rel: None },
+                CueRef { time: 6.0, duration: None, cluster: 952, rel: Some(10) },
+                CueRef { time: 6.0, duration: None, cluster: 952, rel: Some(40) },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_cluster_blocks_extracts_multi_cue_simultaneous_and_signed_timecodes() {
+        let bg = |track: u64, tc: i16, flags: u8, text: &str, dur: Option<u64>, dur_first: bool| {
+            let mut body = Vec::new();
+            if dur_first {
+                if let Some(d) = dur {
+                    body.extend(el(BLOCK_DUR_ID, &uint(d)));
+                }
+                body.extend(el(BLOCK_ID, &block_signed(track, tc, flags, text)));
+            } else {
+                body.extend(el(BLOCK_ID, &block_signed(track, tc, flags, text)));
+                if let Some(d) = dur {
+                    body.extend(el(BLOCK_DUR_ID, &uint(d)));
+                }
+            }
+            el(GROUP_ID, &body)
+        };
+
+        let mut cluster_body = Vec::new();
+        // Unknown/metadata element before Timestamp (e.g. Void 0xEC) should be skipped.
+        cluster_body.extend(el(&[0xEC], &[0xAA; 16]));
+        cluster_body.extend(el(CLUSTER_TS_ID, &uint(10_000)));
+        // Video SimpleBlock & audio BlockGroup on other tracks should be skipped cleanly.
+        cluster_body.extend(el(SIMPLE_ID, &block_signed(1, 0, 0x80, &"V".repeat(128))));
+        cluster_body.extend(bg(2, 100, 0, "audio", Some(200), false));
+        // Negative signed i16 relative timecode: 10_000 - 250 = 9_750 ms.
+        cluster_body.extend(bg(13, -250, 0, "Earlier line", Some(1200), false));
+        // Simultaneous cues at 10_500 ms: one BlockGroup (duration before block) and one SimpleBlock.
+        cluster_body.extend(bg(13, 500, 0, "Top sign", Some(2000), true));
+        cluster_body.extend(el(SIMPLE_ID, &block_signed(13, 500, 0, "Bottom speech")));
+        // Laced blocks for track 13 (Xiph 0x02, Fixed 0x04, EBML 0x06) must be skipped.
+        cluster_body.extend(el(SIMPLE_ID, &block_signed(13, 600, 0x02, "laced-xiph")));
+        cluster_body.extend(bg(13, 700, 0x04, "laced-fixed", Some(500), false));
+        cluster_body.extend(bg(13, 800, 0x06, "laced-ebml", Some(500), false));
+        // Positive timecode later in same cluster.
+        cluster_body.extend(bg(13, 3200, 0, "Later line", Some(3550), false));
+
+        let blocks = parse_cluster_blocks(&cluster_body, 13, 0.001);
+        assert_eq!(blocks.len(), 4);
+        let expect = [
+            (9.75, Some(1.2), "Earlier line"),
+            (10.5, Some(2.0), "Top sign"),
+            (10.5, None, "Bottom speech"),
+            (13.2, Some(3.55), "Later line"),
+        ];
+        for (got, (t, dur, text)) in blocks.iter().zip(expect) {
+            assert!((got.time - t).abs() < 1e-12, "time: {} vs {t}", got.time);
+            match (got.duration, dur) {
+                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-12, "dur: {a} vs {b}"),
+                (None, None) => {}
+                other => panic!("duration mismatch: {other:?}"),
+            }
+            assert_eq!(got.text, text);
+        }
+    }
+
+    #[test]
+    fn parse_cluster_blocks_clamps_underflow_and_survives_extreme_timestamps_and_malformed_data() {
+        // Negative relative timecode larger than cluster_ts clamps to 0.0 (including i16::MIN).
+        let mut underflow = Vec::new();
+        underflow.extend(el(CLUSTER_TS_ID, &uint(100)));
+        underflow.extend(el(SIMPLE_ID, &block_signed(13, -500, 0, "clamped")));
+        underflow.extend(el(SIMPLE_ID, &block_signed(13, i16::MIN, 0, "min-i16")));
+        let blocks = parse_cluster_blocks(&underflow, 13, 0.001);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].time, 0.0);
+        assert_eq!(blocks[0].text, "clamped");
+        assert_eq!(blocks[1].time, 0.0);
+        assert_eq!(blocks[1].text, "min-i16");
+
+        // Huge cluster_ts near i64::MAX / u64::MAX with positive i16::MAX must never panic.
+        let mut huge = Vec::new();
+        huge.extend(el(CLUSTER_TS_ID, &u64::MAX.to_be_bytes()));
+        huge.extend(el(SIMPLE_ID, &block_signed(13, i16::MAX, 0, "max")));
+        let blocks = parse_cluster_blocks(&huge, 13, 0.001);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "max");
+        assert!(blocks[0].time.is_finite());
+
+        // Malformed elements: truncated Block payload, unknown-size child, huge-size child.
+        let mut bad = Vec::new();
+        bad.extend(el(CLUSTER_TS_ID, &uint(1000)));
+        // Valid block first, then truncated 2-byte SimpleBlock payload (no flags byte), then huge size.
+        bad.extend(el(SIMPLE_ID, &block_signed(13, 10, 0, "ok")));
+        bad.extend(el(SIMPLE_ID, &[tvint(13), 0x00]));
+        bad.extend(el(GROUP_ID, &[0xA1, 0xFF, 0x00])); // unknown-size child inside BlockGroup
+        bad.extend_from_slice(SIMPLE_ID);
+        bad.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]); // huge size
+        let blocks = parse_cluster_blocks(&bad, 13, 0.001);
+        assert_eq!(blocks, vec![ClusterBlock { time: 1.01, duration: None, text: "ok".into() }]);
+
+        // Unknown-size child stops cleanly without panic.
+        let mut unk = Vec::new();
+        unk.extend(el(CLUSTER_TS_ID, &uint(1000)));
+        unk.extend_from_slice(&[0xA3, 0xFF, tvint(13), 0, 0, 0, b'x']);
+        assert!(parse_cluster_blocks(&unk, 13, 0.001).is_empty());
+    }
+
+    #[test]
+    fn elem_header_reports_known_and_unknown_sizes() {
+        let hdr = el(CLUSTER_ID, &[0u8; 42]);
+        assert_eq!(
+            elem_header(&hdr),
+            Some(ElemHeader { id: CLUSTER, body: 5, size: 42, known: true })
+        );
+        // 1-byte unknown size (0xFF -> value 127, known = false).
+        let unk1 = [0x1F, 0x43, 0xB6, 0x75, 0xFF];
+        assert_eq!(
+            elem_header(&unk1),
+            Some(ElemHeader { id: CLUSTER, body: 5, size: 127, known: false })
+        );
+        // 8-byte unknown size.
+        let unk8 = [0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(
+            elem_header(&unk8),
+            Some(ElemHeader { id: CLUSTER, body: 12, size: (1u64 << 56) - 1, known: false })
+        );
+        // Truncated or zero-byte header -> None.
+        assert_eq!(elem_header(&[]), None);
+        assert_eq!(elem_header(&[0u8; 16]), None);
+        assert_eq!(elem_header(&[0x1F, 0x43, 0xB6, 0x75]), None);
     }
 
     #[test]
