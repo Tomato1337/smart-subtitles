@@ -64,9 +64,42 @@
   }
 
   function seasonEpisode(s) {
-    if (!s) return null;
-    var m = /S(\d{1,2})E(\d{1,3})/i.exec(s) || /(\d{1,2})x(\d{2,3})/.exec(s);
+    if (typeof s !== 'string' || !s) return null;
+    var m = /(?:^|[^A-Za-z0-9])[Ss]([0-9]{1,2})[._\-\s]*[Ee]([0-9]{1,3})(?:$|[^A-Za-z0-9]|[Ee][0-9]|[Vv][0-9])/.exec(s)
+      || /(?:^|[^A-Za-z0-9])([0-9]{1,2})[xX]([0-9]{2,3})(?:$|[^A-Za-z0-9])/.exec(s);
     return m ? { season: +m[1], episode: +m[2] } : null;
+  }
+
+  function decodePath(path) {
+    try {
+      return decodeURIComponent(path);
+    } catch (_) {
+      return path.replace(/(?:%[0-9a-fA-F]{2})+/g, function(seq) {
+        try {
+          return decodeURIComponent(seq);
+        } catch (__) {
+          return seq.replace(/%[0-7][0-9a-fA-F]/g, function(c) { return decodeURIComponent(c); });
+        }
+      });
+    }
+  }
+
+  function seasonEpisodeFromUrl(u) {
+    if (typeof u !== 'string' || !u) return null;
+    var path = '';
+    try {
+      path = new URL(u).pathname;
+    } catch (_) {
+      var m = /^(?:https?|file):\/\/[^/?#]*([^?#]*)/i.exec(u);
+      path = m ? m[1] : '';
+    }
+    if (!path) return null;
+    var decoded = decodePath(path);
+    var parts = decoded.split(/[\/\\]/);
+    for (var i = parts.length - 1; i >= 0; i--) {
+      if (parts[i]) return seasonEpisode(parts[i]) || seasonEpisode(decoded);
+    }
+    return null;
   }
 
   function tmdb(path) {
@@ -82,7 +115,7 @@
   function buildPayload(p) {
     var d = p.data;
     var movie = p.movie || null;
-    var se = seasonEpisode(d.path || d.title);
+    var se = seasonEpisode(d.path) || seasonEpisode(d.title) || seasonEpisodeFromUrl(d.url);
     var isTv = !!(movie && (movie.name || movie.first_air_date || movie.number_of_seasons));
     var card = null;
     if (movie && movie.id) {

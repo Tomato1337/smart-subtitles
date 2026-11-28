@@ -110,10 +110,51 @@ pub fn media_id_for(url: &str, file_size: Option<u64>) -> String {
 pub fn parse_season_episode(s: &str) -> Option<(u32, u32)> {
     static A: OnceLock<Regex> = OnceLock::new();
     static B: OnceLock<Regex> = OnceLock::new();
-    let a = A.get_or_init(|| Regex::new(r"(?i)S(\d{1,2})E(\d{1,3})").unwrap());
-    let b = B.get_or_init(|| Regex::new(r"(\d{1,2})x(\d{2,3})").unwrap());
+    let a = A.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])[Ss]([0-9]{1,2})[._\-\s]*[Ee]([0-9]{1,3})(?:$|[^A-Za-z0-9]|[Ee][0-9]|[Vv][0-9])").unwrap()
+    });
+    let b = B.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])([0-9]{1,2})[xX]([0-9]{2,3})(?:$|[^A-Za-z0-9])").unwrap()
+    });
     let c = a.captures(s).or_else(|| b.captures(s))?;
     Some((c[1].parse().ok()?, c[2].parse().ok()?))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_season_episode_from_url(raw: &str) -> Option<(u32, u32)> {
+    let u = url::Url::parse(raw).ok()?;
+    let decoded = percent_decode(u.path());
+    decoded
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .and_then(parse_season_episode)
+        .or_else(|| parse_season_episode(&decoded))
 }
 
 pub(crate) fn resume_position(last: f64, from_req: Option<f64>, duration: f64) -> f64 {
@@ -165,6 +206,7 @@ pub fn season_episode_of(r: &SessionRequest) -> (Option<u32>, Option<u32>) {
     }
     r.path.as_deref().and_then(parse_season_episode)
         .or_else(|| parse_season_episode(&r.title))
+        .or_else(|| parse_season_episode_from_url(&r.url))
         .map(|(s, e)| (Some(s), Some(e)))
         .unwrap_or((None, None))
 }
@@ -427,8 +469,85 @@ mod tests {
     #[test]
     fn season_episode() {
         assert_eq!(parse_season_episode("The.Boys.S05E01.Fifteen.mkv"), Some((5, 1)));
+        assert_eq!(parse_season_episode("Breaking.Bad.S01.E01.BDRip.1080p-SOFCJ.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Breaking_Bad_S01_E01_720p.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Show.S01-E01.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Show S01 E01"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Show - S01 - E01 - Pilot.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Show.S1.E1.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("show.s02.e105.mkv"), Some((2, 105)));
+        assert_eq!(parse_season_episode("Show.S01E01E02.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Show.S01E01v2.mkv"), Some((1, 1)));
         assert_eq!(parse_season_episode("Show 2x07"), Some((2, 7)));
+        assert_eq!(parse_season_episode("Show.1x01.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Show_01x01_1080p.mkv"), Some((1, 1)));
+        assert_eq!(parse_season_episode("Show.1X12.mkv"), Some((1, 12)));
+
+        // Negative cases / false positives.
         assert_eq!(parse_season_episode("Marty Supreme"), None);
+        assert_eq!(parse_season_episode("Movie.1920x1080.BDRip.mkv"), None);
+        assert_eq!(parse_season_episode("Movie.1280x720.WEB-DL.mkv"), None);
+        assert_eq!(parse_season_episode("Movie.3840x2160.UHD.mkv"), None);
+        assert_eq!(parse_season_episode("Movie.720x480.mkv"), None);
+        assert_eq!(parse_season_episode("Star.Trek.DS9.E01.mkv"), None);
+        assert_eq!(parse_season_episode("PS2.E03.Trailer.mkv"), None);
+        assert_eq!(parse_season_episode("Show.S100E01.mkv"), None);
+        assert_eq!(parse_season_episode("Show.S01E1000.mkv"), None);
+        assert_eq!(parse_season_episode("Test.S1.E2E.mkv"), None);
+        assert_eq!(parse_season_episode("Video.S1.E720p.mkv"), None);
+        assert_eq!(parse_season_episode("Movie.S01.Edition.mkv"), None);
+        assert_eq!(parse_season_episode("abc-s1e2f-xyz.mkv"), None);
+    }
+
+    #[test]
+    fn season_episode_url_fallback() {
+        let base = |url: &str, title: &str, path: Option<&str>| SessionRequest {
+            url: url.into(),
+            title: title.into(),
+            path: path.map(str::to_string),
+            subtitles: vec![],
+            resume_at: None,
+            card: None,
+            season: None,
+            episode: None,
+            episodes: vec![],
+            playlist: vec![],
+        };
+
+        // Localized title without path falls back to URL filename.
+        let r = base(
+            "http://localhost:8090/stream/Breaking.Bad.S01.E01.BDRip.1080p-SOFCJ.mkv?link=97a13de6bb8b741a099a446e755a8a09cfd3a493&index=1&play",
+            "Во все тяжкие",
+            None,
+        );
+        assert_eq!(season_episode_of(&r), (Some(1), Some(1)));
+
+        // Percent-encoded spaces and Cyrillic in URL path.
+        let r = base(
+            "http://localhost:8090/stream/%D0%92%D0%BE%20%D0%B2%D1%81%D0%B5%20%D1%82%D1%8F%D0%B6%D0%BA%D0%B8%D0%B5%20S02%20E04.mkv?link=abc&index=4&play",
+            "Во все тяжкие",
+            Some("/videos/episode.mkv"),
+        );
+        assert_eq!(season_episode_of(&r), (Some(2), Some(4)));
+
+        // Parent path segment fallback when leaf filename has no S/E, while leaf takes precedence when present.
+        let r = base("http://localhost:8090/stream/Breaking.Bad.S03_E07/video.mkv", "Во все тяжкие", None);
+        assert_eq!(season_episode_of(&r), (Some(3), Some(7)));
+        let r = base("http://localhost:8090/stream/S02E09/Breaking.Bad.S01.E01.mkv", "Во все тяжкие", None);
+        assert_eq!(season_episode_of(&r), (Some(1), Some(1)));
+
+        // Malformed percent sequence does not break decoding.
+        let r = base("http://localhost:8090/stream/100%_Real%20S01-E05.mkv", "Во все тяжкие", None);
+        assert_eq!(season_episode_of(&r), (Some(1), Some(5)));
+
+        // Hostname and query string must not trigger false positives.
+        let r = base("http://s01e01.cdn.example/stream/Zerkalo.1975.1920x1080.mkv?token=s02e03", "Зеркало", None);
+        assert_eq!(season_episode_of(&r), (None, None));
+
+        // Explicit season/episode takes precedence over path/title/url.
+        let mut r = base("http://localhost:8090/stream/Breaking.Bad.S01.E01.mkv", "Show S02E02", Some("Show.S03E03.mkv"));
+        r.season = Some(4);
+        assert_eq!(season_episode_of(&r), (Some(4), None));
     }
 
     #[test]
