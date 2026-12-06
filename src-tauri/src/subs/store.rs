@@ -90,13 +90,18 @@ pub fn append_cues(conn: &Connection, media_id: &str, track: u64, cues: &[RawCue
     Ok(true)
 }
 
-/// `(track, cues written so far, cues in the whole track)` of an interrupted embedded load.
-pub fn embedded_progress(conn: &Connection, media_id: &str) -> rusqlite::Result<Option<(u64, u32, u32)>> {
+/// `(track, label, cues written so far, cues in the whole track)` of an embedded load.
+pub fn embedded_load_info(conn: &Connection, media_id: &str) -> rusqlite::Result<Option<(u64, String, u32, u32)>> {
     use rusqlite::OptionalExtension;
-    conn.query_row("SELECT track,next_cue,total_cues FROM embedded_load WHERE media_id=?1", [media_id], |r| {
-        Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
+    conn.query_row("SELECT track,label,next_cue,total_cues FROM embedded_load WHERE media_id=?1", [media_id], |r| {
+        Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?))
     })
     .optional()
+}
+
+/// `(track, cues written so far, cues in the whole track)` of an interrupted embedded load.
+pub fn embedded_progress(conn: &Connection, media_id: &str) -> rusqlite::Result<Option<(u64, u32, u32)>> {
+    Ok(embedded_load_info(conn, media_id)?.map(|(track, _, next, total)| (track, next, total)))
 }
 
 pub fn list(conn: &Connection, media_id: &str) -> rusqlite::Result<SubsList> {

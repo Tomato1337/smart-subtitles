@@ -89,6 +89,8 @@ export const api = {
  subsEmbeddedState: (mediaId: string) => call<EmbeddedState | null>('subs_embedded_state', { mediaId }),
  /** The modal's answer: `true` starts reading the track, `false` lets the next source try. */
  subsEmbeddedDecide: (mediaId: string, accept: boolean) => call<void>('subs_embedded_decide', { mediaId, accept }),
+ /** Resumes a failed embedded subtitle load from its saved `next_cue` without erasing loaded cues. */
+ subsEmbeddedRetry: (mediaId: string) => call<void>('subs_embedded_retry', { mediaId }),
 
  annotPrioritize: (mediaId: string, cueIdx: number) => call<void>('annot_prioritize', { mediaId, cueIdx }),
  annotRetry: (mediaId: string, firstIdx: number) => call<void>('annot_retry', { mediaId, firstIdx }),

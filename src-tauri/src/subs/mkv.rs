@@ -439,34 +439,61 @@ fn parse_block_data(block: &[u8], track: u64) -> Option<(i16, String)> {
     Some((tc, String::from_utf8_lossy(&frame[3..]).into_owned()))
 }
 
+/// Distinguishes zero-filled holes (e.g. TorrServer returning 0x00 for an evicted/partial piece)
+/// from arbitrary malformed or truncated Matroska data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterError {
+    ZeroHole,
+    Corrupt,
+}
+
+/// True when `buf` is non-empty and either all zero bytes or starts with at least 16 zero bytes
+/// (impossible for a valid EBML element header, typical of TorrServer cache/piece zero-holes).
+pub fn starts_with_zero_hole(buf: &[u8]) -> bool {
+    !buf.is_empty() && (buf.iter().all(|&b| b == 0) || (buf.len() >= 16 && buf[..16].iter().all(|&b| b == 0)))
+}
+
 fn bad_cluster() -> anyhow::Error {
     anyhow!("повреждённый или неполный кластер Matroska")
 }
 
-/// Extracts every non-laced block of `track` from a Cluster body, skipping other tracks by element
-/// headers. Absolute timestamps combine Cluster `Timestamp` (`0xE7`) with each block's signed `i16`
-/// relative timecode without overflow. Returns `Err` if walking does not cleanly reach the end of
-/// `cluster_body` (e.g. a zero-filled partial torrent piece or truncated EBML element).
-pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> anyhow::Result<Vec<ClusterBlock>> {
+/// Extracts every non-laced block of `track` from a Cluster body, classifying zero-filled holes
+/// separately from corrupt/truncated EBML.
+pub fn parse_cluster_blocks_checked(cluster_body: &[u8], track: u64, scale: f64) -> Result<Vec<ClusterBlock>, ClusterError> {
+    if starts_with_zero_hole(cluster_body) {
+        return Err(ClusterError::ZeroHole);
+    }
     let mut cluster_ts: u64 = 0;
     let mut raw: Vec<(i16, Option<u64>, String)> = Vec::new();
     let mut i = 0usize;
     while i < cluster_body.len() {
-        let h = header(cluster_body, i).ok_or_else(bad_cluster)?;
+        let Some(h) = header(cluster_body, i) else {
+            return Err(if starts_with_zero_hole(&cluster_body[i..]) {
+                ClusterError::ZeroHole
+            } else {
+                ClusterError::Corrupt
+            });
+        };
         if !h.known {
-            return Err(bad_cluster());
+            return Err(ClusterError::Corrupt);
         }
-        let size = usize::try_from(h.size).map_err(|_| bad_cluster())?;
-        let end = h.body.checked_add(size).ok_or_else(bad_cluster)?;
-        let body = cluster_body.get(h.body..end).ok_or_else(bad_cluster)?;
+        let size = usize::try_from(h.size).map_err(|_| ClusterError::Corrupt)?;
+        let end = h.body.checked_add(size).ok_or(ClusterError::Corrupt)?;
+        let body = cluster_body.get(h.body..end).ok_or(ClusterError::Corrupt)?;
         i = end;
         match h.id {
             CLUSTER_TIMESTAMP => cluster_ts = uint(body),
             SIMPLE_BLOCK => {
-                let (t, n) = vint(body, 0, false).ok_or_else(bad_cluster)?;
-                let frame = body.get(n..).ok_or_else(bad_cluster)?;
+                let Some((t, n)) = vint(body, 0, false) else {
+                    return Err(if starts_with_zero_hole(body) {
+                        ClusterError::ZeroHole
+                    } else {
+                        ClusterError::Corrupt
+                    });
+                };
+                let frame = body.get(n..).ok_or(ClusterError::Corrupt)?;
                 if frame.len() < 3 {
-                    return Err(bad_cluster());
+                    return Err(ClusterError::Corrupt);
                 }
                 if t == track {
                     if let Some((tc, text)) = parse_block_data(body, track) {
@@ -479,19 +506,31 @@ pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> anyh
                 let mut dur: Option<u64> = None;
                 let mut j = 0usize;
                 while j < body.len() {
-                    let ch = header(body, j).ok_or_else(bad_cluster)?;
+                    let Some(ch) = header(body, j) else {
+                        return Err(if starts_with_zero_hole(&body[j..]) {
+                            ClusterError::ZeroHole
+                        } else {
+                            ClusterError::Corrupt
+                        });
+                    };
                     if !ch.known {
-                        return Err(bad_cluster());
+                        return Err(ClusterError::Corrupt);
                     }
-                    let csize = usize::try_from(ch.size).map_err(|_| bad_cluster())?;
-                    let cend = ch.body.checked_add(csize).ok_or_else(bad_cluster)?;
-                    let cbody = body.get(ch.body..cend).ok_or_else(bad_cluster)?;
+                    let csize = usize::try_from(ch.size).map_err(|_| ClusterError::Corrupt)?;
+                    let cend = ch.body.checked_add(csize).ok_or(ClusterError::Corrupt)?;
+                    let cbody = body.get(ch.body..cend).ok_or(ClusterError::Corrupt)?;
                     j = cend;
                     match ch.id {
                         BLOCK if block.is_none() => {
-                            let (t, n) = vint(cbody, 0, false).ok_or_else(bad_cluster)?;
+                            let Some((t, n)) = vint(cbody, 0, false) else {
+                                return Err(if starts_with_zero_hole(cbody) {
+                                    ClusterError::ZeroHole
+                                } else {
+                                    ClusterError::Corrupt
+                                });
+                            };
                             if cbody.get(n..).is_none_or(|f| f.len() < 3) {
-                                return Err(bad_cluster());
+                                return Err(ClusterError::Corrupt);
                             }
                             if t == track {
                                 block = Some(cbody);
@@ -527,6 +566,14 @@ pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> anyh
             }
         })
         .collect())
+}
+
+/// Extracts every non-laced block of `track` from a Cluster body, skipping other tracks by element
+/// headers. Absolute timestamps combine Cluster `Timestamp` (`0xE7`) with each block's signed `i16`
+/// relative timecode without overflow. Returns `Err` if walking does not cleanly reach the end of
+/// `cluster_body` (e.g. a zero-filled partial torrent piece or truncated EBML element).
+pub fn parse_cluster_blocks(cluster_body: &[u8], track: u64, scale: f64) -> anyhow::Result<Vec<ClusterBlock>> {
+    parse_cluster_blocks_checked(cluster_body, track, scale).map_err(|_| bad_cluster())
 }
 
 /// The line stored at the cue position: `(cluster size vint length, BlockDuration ticks, text)`.
@@ -990,18 +1037,22 @@ mod tests {
         zero_gap.extend(el(SIMPLE_ID, &block_signed(1, 0, 0x80, "video")));
         zero_gap.extend_from_slice(&[0u8; 64]);
         assert!(parse_cluster_blocks(&zero_gap, 13, 0.001).is_err());
+        assert_eq!(parse_cluster_blocks_checked(&zero_gap, 13, 0.001), Err(ClusterError::ZeroHole));
+        assert_eq!(parse_cluster_blocks_checked(&[0u8; 64], 13, 0.001), Err(ClusterError::ZeroHole));
 
-        // Truncated SimpleBlock payload (missing flags byte) -> Err.
+        // Truncated SimpleBlock payload (missing flags byte) -> Err (Corrupt, not ZeroHole).
         let mut trunc_sb = Vec::new();
         trunc_sb.extend(el(CLUSTER_TS_ID, &uint(1000)));
         trunc_sb.extend(el(SIMPLE_ID, &[tvint(13), 0x00]));
         assert!(parse_cluster_blocks(&trunc_sb, 13, 0.001).is_err());
+        assert_eq!(parse_cluster_blocks_checked(&trunc_sb, 13, 0.001), Err(ClusterError::Corrupt));
 
-        // Zero-filled SimpleBlock body (invalid track vint 0x00) -> Err.
+        // Zero-filled SimpleBlock body (invalid track vint 0x00) -> ZeroHole.
         let mut zero_sb = Vec::new();
         zero_sb.extend(el(CLUSTER_TS_ID, &uint(1000)));
         zero_sb.extend(el(SIMPLE_ID, &[0u8; 16]));
         assert!(parse_cluster_blocks(&zero_sb, 13, 0.001).is_err());
+        assert_eq!(parse_cluster_blocks_checked(&zero_sb, 13, 0.001), Err(ClusterError::ZeroHole));
 
         // Unknown-size child inside BlockGroup -> Err.
         let mut bad_bg = Vec::new();

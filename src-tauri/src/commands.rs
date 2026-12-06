@@ -510,6 +510,13 @@ pub async fn subs_embedded_decide(st: St<'_>, media_id: String, accept: bool) ->
     Ok(())
 }
 
+/// Resumes a failed embedded subtitle load from its saved `next_cue` without discarding stored cues.
+#[tauri::command]
+pub async fn subs_embedded_retry(st: St<'_>, media_id: String) -> Res<()> {
+    let s = current_for(&st, &media_id)?;
+    crate::subs::embedded::retry(&st, &s).await
+}
+
 #[tauri::command]
 pub async fn annot_prioritize(st: St<'_>, media_id: String, cue_idx: u32) -> Res<()> {
     crate::llm::annotate::prioritize(&*current_for(&st, &media_id)?, cue_idx);

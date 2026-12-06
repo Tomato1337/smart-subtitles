@@ -217,6 +217,7 @@ pub fn run() {
             commands::subs_select,
             commands::subs_embedded_state,
             commands::subs_embedded_decide,
+            commands::subs_embedded_retry,
             commands::annot_prioritize,
             commands::annot_status,
             commands::annot_estimate,

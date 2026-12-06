@@ -206,6 +206,18 @@ async fn warm_pieces(http: &reqwest::Client, src: &str, from: u64, span: u64, pi
     }
 }
 
+fn is_zero_range(buf: &[u8]) -> bool {
+    buf.is_empty() || mkv::starts_with_zero_hole(buf)
+}
+
+fn zero_range_error(is_torrserver: bool) -> String {
+    if is_torrserver {
+        "TorrServer вернул пустые данные (нули) — не хватает кеша; увеличьте размер кеша TorrServer или выберите внешние субтитры".into()
+    } else {
+        "источник вернул пустые данные вместо блока субтитров".into()
+    }
+}
+
 /// Body of the element whose header starts at `at`: from the already-read head, else one header
 /// read and one body read. `max` bounds the element size.
 async fn body_at(http: &reqwest::Client, src: &str, at: u64, head: &[u8], max: u64) -> Result<Vec<u8>, String> {
@@ -220,7 +232,11 @@ async fn body_at(http: &reqwest::Client, src: &str, at: u64, head: &[u8], max: u
             }
         }
     }
+    let is_ts = torrserver::target(src).is_some();
     let hdr = read_range(http, src, at, 16).await?;
+    if is_zero_range(&hdr) {
+        return Err(zero_range_error(is_ts));
+    }
     let (hn, size) = elem_header(&hdr)?;
     if size == 0 || size > max {
         return Err(format!("неожиданный размер элемента Matroska: {size}"));
@@ -228,7 +244,11 @@ async fn body_at(http: &reqwest::Client, src: &str, at: u64, head: &[u8], max: u
     let next = at
         .checked_add(hn as u64)
         .ok_or_else(|| "смещение элемента Matroska переполнено".to_string())?;
-    read_range(http, src, next, size).await
+    let body = read_range(http, src, next, size).await?;
+    if is_zero_range(&body) {
+        return Err(zero_range_error(is_ts));
+    }
+    Ok(body)
 }
 
 async fn get_or_cache_ok<F, Fut>(
@@ -263,6 +283,9 @@ pub async fn index(st: &Arc<AppState>, s: &Arc<Session>, track: Option<u64>) -> 
 
 async fn read_index(st: &Arc<AppState>, s: &Arc<Session>) -> Result<Index, String> {
     let (head_bytes, file_size) = read_range_with_total(&st.http, &s.src, 0, 64 * 1024).await?;
+    if is_zero_range(&head_bytes) {
+        return Err(zero_range_error(torrserver::target(&s.src).is_some()));
+    }
     let mut head = mkv::parse_head(&head_bytes).map_err(|e| e.to_string())?;
     if head.cues.is_none() {
         // The first SeekHead can name a second one deeper in the file.
@@ -360,7 +383,7 @@ async fn head_until(st: &AppState, s: &Session, idx: &Index) -> f64 {
     (resume + HEAD_SECS).min(end)
 }
 
-fn state_of(idx: &Index, from: usize, head: f64, stored: u32) -> EmbeddedState {
+fn state_of(idx: &Index, from: usize, head: f64, stored: u32, loaded_until: f64) -> EmbeddedState {
     let piece = idx.file.piece;
     let (est_bytes, head_bytes) = estimate(&idx.cues, from, head, piece);
     EmbeddedState {
@@ -368,12 +391,34 @@ fn state_of(idx: &Index, from: usize, head: f64, stored: u32) -> EmbeddedState {
         track: label(&idx.track),
         total_cues: idx.cues.len() as u32,
         loaded_cues: stored,
-        loaded_until: idx.cues.get(from).or_else(|| idx.cues.last()).map(|c| c.time).unwrap_or(0.0),
+        loaded_until,
         head_until: head,
         est_bytes,
         head_bytes,
         piece_bytes: piece,
         message: None,
+    }
+}
+
+fn placeholder_state(
+    phase: &'static str,
+    track: String,
+    total_cues: u32,
+    loaded_cues: u32,
+    loaded_until: f64,
+    message: Option<String>,
+) -> EmbeddedState {
+    EmbeddedState {
+        phase,
+        track,
+        total_cues,
+        loaded_cues,
+        loaded_until,
+        head_until: loaded_until,
+        est_bytes: 0,
+        head_bytes: 0,
+        piece_bytes: 0,
+        message,
     }
 }
 
@@ -391,7 +436,7 @@ pub async fn start(st: &Arc<AppState>, s: &Arc<Session>, track: Option<u64>, con
         }
     };
     let head = head_until(st, s, &idx).await;
-    let mut state = state_of(&idx, 0, head, 0);
+    let mut state = state_of(&idx, 0, head, 0, 0.0);
     if !confirmed {
         state.phase = "confirm";
         set_state(st, s, Some(state.clone()));
@@ -440,40 +485,154 @@ pub async fn start(st: &Arc<AppState>, s: &Arc<Session>, track: Option<u64>, con
     Some(())
 }
 
-/// Continues a load the user already agreed to when the film was opened last time.
-pub async fn resume(st: &Arc<AppState>, s: &Arc<Session>) {
+fn replace_cancel_token(s: &Session) -> CancellationToken {
+    let token = s.cancel.child_token();
+    let old = std::mem::replace(&mut *s.embedded_cancel.lock().unwrap(), token.clone());
+    old.cancel();
+    token
+}
+
+async fn resume_inner(st: &Arc<AppState>, s: &Arc<Session>, is_retry: bool) -> Result<(), String> {
+    let (track, track_label, next, total, stored, stored_until, token) = {
+        let _guard = if is_retry { Some(acquire::lock_install(&s.id).await) } else { None };
+        if s.cancel.is_cancelled() {
+            return if is_retry { Err("сессия закрыта".into()) } else { Ok(()) };
+        }
+        if is_retry
+            && s.embedded
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|e| e.phase == "loading" || e.phase == "confirm")
+        {
+            return Ok(());
+        }
+        let mid = s.media_id.clone();
+        let info = st.db(move |c| store::embedded_load_info(c, &mid)).await?;
+        let Some((track, track_label, next, total)) = info else {
+            return if is_retry {
+                Err("нет прерванной загрузки встроенных субтитров".into())
+            } else {
+                Ok(())
+            };
+        };
+        let mid = s.media_id.clone();
+        let (stored, stored_until) = st.db(move |c| stored_cue_stats_db(c, &mid)).await.unwrap_or((0, 0.0));
+        if next >= total && stored > 0 {
+            if is_retry {
+                let done = placeholder_state("done", track_label, total, stored, stored_until, None);
+                set_state(st, s, Some(done));
+                acquire::status(st, status_for_stored(&s.media_id, stored));
+            } else {
+                set_state(st, s, None);
+            }
+            return Ok(());
+        }
+        let token = replace_cancel_token(s);
+        if is_retry {
+            let loading = placeholder_state("loading", track_label.clone(), total, stored, stored_until, None);
+            set_state(st, s, Some(loading));
+            acquire::status(
+                st,
+                SubsStatus::new(&s.media_id, "downloading")
+                    .msg(if stored > 0 { "докачиваю встроенные субтитры" } else { "встроенные субтитры" }),
+            );
+        }
+        (track, track_label, next, total, stored, stored_until, token)
+    };
+
+    // Release install lock while reading the MKV index so switching subtitles is never blocked.
+    let idx_res = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Ok(()),
+        r = index(st, s, Some(track)) => r,
+    };
+
+    let _guard = acquire::lock_install(&s.id).await;
+    if token.is_cancelled() || s.cancel.is_cancelled() {
+        return Ok(());
+    }
     let mid = s.media_id.clone();
-    let Some((track, next, _)) = st.db(move |c| store::embedded_progress(c, &mid)).await.ok().flatten() else { return };
-    // One loader per session: a second one would append the same cues twice.
-    s.embedded_cancel.lock().unwrap().cancel();
-    let idx = match index(st, s, Some(track)).await {
+    let current = st.db(move |c| store::embedded_load_info(c, &mid)).await.ok().flatten();
+    let Some((cur_track, cur_label, cur_next, cur_total)) = current else {
+        return Ok(());
+    };
+    if cur_track != track {
+        return Ok(());
+    }
+    let mid = s.media_id.clone();
+    let (stored, stored_until) = st.db(move |c| stored_cue_stats_db(c, &mid)).await.unwrap_or((stored, stored_until));
+
+    let idx = match idx_res {
         Ok(i) => i,
         Err(e) => {
-            // The cues read so far stay usable: only the rest of the track is out of reach.
-            acquire::warn(st, s, e);
-            return;
+            let mut failed = placeholder_state("failed", cur_label, cur_total.max(total), stored, stored_until, None);
+            fail(st, s, &mut failed, e).await;
+            return Ok(());
         }
     };
-    let from = next as usize;
+    let from = cur_next.max(next) as usize;
     if from >= idx.cues.len() {
-        set_state(st, s, None);
-        return;
+        if stored > 0 {
+            if is_retry {
+                let mut done = state_of(&idx, idx.cues.len(), stored_until, stored, stored_until);
+                done.phase = "done";
+                set_state(st, s, Some(done));
+                acquire::status(st, status_for_stored(&s.media_id, stored));
+            } else {
+                set_state(st, s, None);
+            }
+        } else {
+            let mut empty = state_of(&idx, from, 0.0, 0, 0.0);
+            fail(st, s, &mut empty, "в блоках дорожки нет читаемого текста".into()).await;
+        }
+        return Ok(());
     }
-    let head = head_until(st, s, &idx).await;
-    let mid = s.media_id.clone();
-    let stored = st.db(move |c| stored_cue_count_db(c, &mid)).await.unwrap_or(0);
-    let state = state_of(&idx, from, head, stored);
+    // Retries and partial resumes load in the background without popping a blocking modal,
+    // and keep concurrency gentle (`width = 4`) so TorrServer's cache is not thrashed.
+    let head = if is_retry || stored > 0 {
+        stored_until
+    } else {
+        head_until(st, s, &idx).await
+    };
+    let state = state_of(&idx, from, head, stored, stored_until);
+    let _ = track_label;
     set_state(st, s, Some(state.clone()));
-    acquire::status(st, SubsStatus::new(&s.media_id, "downloading").msg("встроенные субтитры"));
-    spawn_load(st, s, idx, from, head, state);
+    acquire::status(
+        st,
+        SubsStatus::new(&s.media_id, "downloading")
+            .msg(if stored > 0 { "докачиваю встроенные субтитры" } else { "встроенные субтитры" }),
+    );
+    spawn_load_with_token(st, s, idx, from, head, state, token);
+    Ok(())
+}
+
+/// Continues a load the user already agreed to when the film was opened last time.
+pub async fn resume(st: &Arc<AppState>, s: &Arc<Session>) {
+    let _ = resume_inner(st, s, false).await;
+}
+
+/// Resumes a failed embedded subtitle load from its saved `next_cue` without discarding stored cues.
+pub async fn retry(st: &Arc<AppState>, s: &Arc<Session>) -> Result<(), String> {
+    resume_inner(st, s, true).await
 }
 
 fn spawn_load(st: &Arc<AppState>, s: &Arc<Session>, idx: Arc<Index>, from: usize, head: f64, state: EmbeddedState) {
     // The token is taken before the task starts, so a subtitle source that takes over between the
     // spawn and the task's first poll can still stop this load.
-    let token = s.cancel.child_token();
-    let old = std::mem::replace(&mut *s.embedded_cancel.lock().unwrap(), token.clone());
-    old.cancel();
+    let token = replace_cancel_token(s);
+    spawn_load_with_token(st, s, idx, from, head, state, token);
+}
+
+fn spawn_load_with_token(
+    st: &Arc<AppState>,
+    s: &Arc<Session>,
+    idx: Arc<Index>,
+    from: usize,
+    head: f64,
+    state: EmbeddedState,
+    token: CancellationToken,
+) {
     let (st, s) = (st.clone(), s.clone());
     tauri::async_runtime::spawn(async move { load(st, s, idx, from, head, state, token).await });
 }
@@ -601,6 +760,7 @@ async fn fetch_by_rel(
     rel: u64,
 ) -> Result<Fetched, FetchErr> {
     let track = idx.track.number;
+    let is_ts = idx.file.piece > PIECE_PLAIN || torrserver::target(src).is_some();
     let err = |msg: String, warm_span: Option<u64>| FetchErr { msg, warm_span };
     let base = cluster
         .checked_add(rel)
@@ -614,7 +774,12 @@ async fn fetch_by_rel(
     }
     // Either the text did not fit the window, or the position holds something else entirely.
     let Some((l, total)) = mkv::block_span(&win, track) else {
-        return Err(err("блок субтитров не найден".into(), None));
+        let msg = if is_zero_range(&win) {
+            zero_range_error(is_ts)
+        } else {
+            "блок субтитров не найден".into()
+        };
+        return Err(err(msg, None));
     };
     let span = Some((4u64.saturating_add(l as u64)).saturating_add(total));
     let exact_at = cluster
@@ -624,7 +789,12 @@ async fn fetch_by_rel(
         .ok_or_else(|| err("смещение блока субтитров переполнено".into(), span))?;
     let exact = read_range(http, src, exact_at, total).await.map_err(|m| err(m, span))?;
     let Some((_, dur, text)) = mkv::block_in_window(&exact, track) else {
-        return Err(err("блок субтитров не прочитан".into(), span));
+        let msg = if is_zero_range(&exact) {
+            zero_range_error(is_ts)
+        } else {
+            "блок субтитров не прочитан".into()
+        };
+        return Err(err(msg, span));
     };
     Ok(Fetched { text, dur: dur.map(|d| d as f64 * idx.file.scale) })
 }
@@ -636,9 +806,13 @@ async fn read_cluster_blocks(
     idx: &Index,
     cluster: u64,
 ) -> Result<ParsedCluster, FetchErr> {
+    let is_ts = idx.file.piece > PIECE_PLAIN || torrserver::target(src).is_some();
     let hdr = read_range(http, src, cluster, 16)
         .await
         .map_err(|msg| FetchErr { msg, warm_span: None })?;
+    if is_zero_range(&hdr) {
+        return Err(FetchErr { msg: zero_range_error(is_ts), warm_span: None });
+    }
     let (hn, size) = cluster_header(&hdr).map_err(|msg| FetchErr { msg, warm_span: None })?;
     let span = (hn as u64).saturating_add(size);
     let body = if let Some(slice) = usize::try_from(size)
@@ -659,8 +833,13 @@ async fn read_cluster_blocks(
         }
         bytes
     };
-    let blocks = mkv::parse_cluster_blocks(&body, idx.track.number, idx.file.scale)
-        .map_err(|e| FetchErr { msg: e.to_string(), warm_span: Some(span) })?;
+    let blocks = mkv::parse_cluster_blocks_checked(&body, idx.track.number, idx.file.scale).map_err(|err| {
+        let msg = match err {
+            mkv::ClusterError::ZeroHole => zero_range_error(is_ts),
+            mkv::ClusterError::Corrupt => "повреждённый или неполный кластер Matroska".into(),
+        };
+        FetchErr { msg, warm_span: Some(span) }
+    })?;
     Ok(ParsedCluster { span, blocks })
 }
 
@@ -789,10 +968,10 @@ async fn load(st: Arc<AppState>, s: Arc<Session>, idx: Arc<Index>, from: usize, 
             };
             push_fetched(&mut buf, &idx.cues, i, got);
             next_cue = (i + 1) as u32;
-            state.loaded_until = idx.cues.get(i + 1).map(|c| c.time).unwrap_or(head);
             // A full batch, the end of the head (the film may start), or the end of the track.
             if buf.len() >= annotate::BATCH as usize || i + 1 == range.1 || i + 1 == idx.cues.len() {
-                match flush(&st, &s, &idx, &token, &mut buf, next_cue, &mut state, &mut first).await {
+                let flushed_until = idx.cues.get(i + 1).map(|c| c.time).unwrap_or(head);
+                match flush(&st, &s, &idx, &token, &mut buf, next_cue, flushed_until, &mut state, &mut first).await {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(e) => {
@@ -804,7 +983,8 @@ async fn load(st: Arc<AppState>, s: Arc<Session>, idx: Arc<Index>, from: usize, 
         }
     }
     if !buf.is_empty() {
-        match flush(&st, &s, &idx, &token, &mut buf, next_cue, &mut state, &mut first).await {
+        let flushed_until = idx.cues.get(next_cue as usize).map(|c| c.time).unwrap_or(head);
+        match flush(&st, &s, &idx, &token, &mut buf, next_cue, flushed_until, &mut state, &mut first).await {
             Ok(true) => {}
             Ok(false) => return,
             Err(e) => {
@@ -819,7 +999,7 @@ async fn load(st: Arc<AppState>, s: Arc<Session>, idx: Arc<Index>, from: usize, 
     // A whole track with nothing stored means the blocks were not text we could read: saying
     // "done" would leave the film without subtitles and without an explanation.
     let mid = s.media_id.clone();
-    let stored = st.db(move |c| stored_cue_count_db(c, &mid)).await.unwrap_or(0);
+    let (stored, _) = st.db(move |c| stored_cue_stats_db(c, &mid)).await.unwrap_or((0, 0.0));
     if stored == 0 {
         fail(&st, &s, &mut state, "в блоках дорожки нет читаемого текста".into()).await;
         return;
@@ -833,9 +1013,15 @@ async fn load(st: Arc<AppState>, s: Arc<Session>, idx: Arc<Index>, from: usize, 
     annotate::emit_status(&st, &s.media_id).await;
 }
 
-fn stored_cue_count_db(conn: &rusqlite::Connection, media_id: &str) -> rusqlite::Result<u32> {
-    let stored: i64 = conn.query_row("SELECT count(*) FROM cue WHERE media_id=?1", [media_id], |r| r.get(0))?;
-    Ok(stored.max(0) as u32)
+fn stored_cue_stats_db(conn: &rusqlite::Connection, media_id: &str) -> rusqlite::Result<(u32, f64)> {
+    let (stored, until): (i64, f64) = conn.query_row(
+        "SELECT count(*), coalesce(max(end), 0.0) FROM cue WHERE media_id=?1",
+        [media_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let stored = stored.max(0) as u32;
+    let until = if stored > 0 && until.is_finite() { until.max(0.0) } else { 0.0 };
+    Ok((stored, until))
 }
 
 fn flush_db(
@@ -844,10 +1030,10 @@ fn flush_db(
     track: u64,
     cues: &[RawCue],
     next_cue: u32,
-) -> rusqlite::Result<(bool, u32)> {
+) -> rusqlite::Result<(bool, u32, f64)> {
     let owned = store::append_cues(conn, media_id, track, cues, next_cue)?;
-    let stored = stored_cue_count_db(conn, media_id)?;
-    Ok((owned, stored))
+    let (stored, until) = stored_cue_stats_db(conn, media_id)?;
+    Ok((owned, stored, until))
 }
 
 fn status_for_stored(media_id: &str, stored: u32) -> SubsStatus {
@@ -867,6 +1053,7 @@ async fn flush(
     token: &CancellationToken,
     buf: &mut Vec<RawCue>,
     next_cue: u32,
+    flushed_until: f64,
     state: &mut EmbeddedState,
     first: &mut bool,
 ) -> Result<bool, String> {
@@ -876,13 +1063,14 @@ async fn flush(
     let cues = store::normalize(std::mem::take(buf));
     let mid = s.media_id.clone();
     let track = idx.track.number;
-    let (owned, stored_cues) = st
+    let (owned, stored_cues, stored_until) = st
         .db(move |c| flush_db(c, &mid, track, &cues, next_cue))
         .await?;
     if !owned {
         return Ok(false);
     }
     state.loaded_cues = stored_cues;
+    state.loaded_until = if stored_cues > 0 { flushed_until.max(stored_until) } else { 0.0 };
     // The prompt prefix carries the whole script, so it must be rebuilt from the longer cue list.
     *s.prefix.lock().unwrap() = None;
     s.cues_grew.notify_one();
@@ -898,10 +1086,11 @@ async fn flush(
 
 async fn fail(st: &Arc<AppState>, s: &Arc<Session>, state: &mut EmbeddedState, e: String) {
     let mid = s.media_id.clone();
-    let stored = st.db(move |c| stored_cue_count_db(c, &mid)).await.unwrap_or(0);
+    let (stored, stored_until) = st.db(move |c| stored_cue_stats_db(c, &mid)).await.unwrap_or((0, 0.0));
     state.loaded_cues = stored;
+    state.loaded_until = stored_until;
     state.phase = "failed";
-    state.message = Some(format!("загрузка прервана: {e}"));
+    state.message = Some(e.clone());
     set_state(st, s, Some(state.clone()));
     acquire::warn(st, s, format!("загрузка встроенных субтитров: {e}"));
     acquire::status(st, status_for_stored(&s.media_id, stored));
@@ -1446,17 +1635,95 @@ mod tests {
         store::begin_embedded(&c, "m1", 3, "ENG", 10).unwrap();
 
         // Batch 1 normalized to 0 valid cues: next_cue advances for resume, stored remains 0 -> status is "none", never "ready".
-        let (owned, stored) = flush_db(&c, "m1", 3, &[], 5).unwrap();
+        let (owned, stored, until) = flush_db(&c, "m1", 3, &[], 5).unwrap();
         assert!(owned);
         assert_eq!(stored, 0);
+        assert_eq!(until, 0.0);
         assert_eq!(status_for_stored("m1", stored).state, "none");
 
-        // Batch 2 stores 1 readable cue -> stored = 1 -> status becomes "ready".
+        // Batch 2 stores 1 readable cue -> stored = 1, until = 2.0 -> status becomes "ready".
         let cues = store::normalize(vec![RawCue { start: 1.0, end: 2.0, text: "Hello".into() }]);
-        let (owned, stored) = flush_db(&c, "m1", 3, &cues, 10).unwrap();
+        let (owned, stored, until) = flush_db(&c, "m1", 3, &cues, 10).unwrap();
         assert!(owned);
         assert_eq!(stored, 1);
+        assert_eq!(until, 2.0);
         assert_eq!(status_for_stored("m1", stored).state, "ready");
+        assert_eq!(stored_cue_stats_db(&c, "m1").unwrap(), (1, 2.0));
+        assert_eq!(store::embedded_load_info(&c, "m1").unwrap(), Some((3, "ENG".into(), 10, 10)));
+    }
+
+    #[tokio::test]
+    async fn fetch_reports_zero_filled_range_distinct_from_corrupt_mkv() {
+        use axum::{
+            extract::State,
+            http::{header, HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+
+        async fn serve_bytes(State(data): State<Arc<Vec<u8>>>, headers: HeaderMap) -> impl IntoResponse {
+            let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap();
+            let (s, e) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+            let start: usize = s.parse().unwrap();
+            let end: usize = e.parse::<usize>().unwrap().min(data.len() - 1);
+            let cr = format!("bytes {start}-{end}/{}", data.len());
+            (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, cr)], data[start..=end].to_vec())
+        }
+
+        let piece: u64 = 65_536;
+        let zeros = Arc::new(vec![0u8; piece as usize]);
+        let garbage = Arc::new(vec![0x55u8; piece as usize]);
+        let app = Router::new()
+            .route("/zeros.mkv", get(serve_bytes).with_state(zeros))
+            .route("/garbage.mkv", get(serve_bytes).with_state(garbage));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let make_idx = |piece_len: u64| Index {
+            track: mkv::TextTrack { number: 4, name: String::new(), lang: "eng".into(), forced: false },
+            cues: vec![],
+            file: Arc::new(File {
+                seg_data: 0,
+                scale: 0.001,
+                piece: piece_len,
+                file_size: Some(piece),
+                tracks: vec![],
+                cues_body: vec![],
+            }),
+        };
+        let cache = ClusterCache::new(CLUSTER_CACHE_CAP);
+        let cue_v4 = mkv::CueRef { time: 1561.0, duration: None, cluster: 0, rel: Some(0) };
+        let cue_v2 = mkv::CueRef { time: 1561.0, duration: None, cluster: 0, rel: None };
+
+        // TorrServer-style (piece > PIECE_PLAIN) all-zero Range response gives actionable cache hint for both v4 and v2.
+        let ts_idx = make_idx(piece);
+        let err_v4 = fetch_with_backoff(&http, &format!("http://{addr}/zeros.mkv"), &ts_idx, &cache, &cue_v4, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err_v4.contains("TorrServer") && err_v4.contains("нули") && err_v4.contains("кеш"), "got: {err_v4}");
+
+        let err_v2 = fetch_with_backoff(&http, &format!("http://{addr}/zeros.mkv"), &ts_idx, &cache, &cue_v2, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err_v2.contains("TorrServer") && err_v2.contains("нули"), "got: {err_v2}");
+
+        // Plain HTTP all-zero response gives generic empty-data message (no TorrServer mention).
+        let plain_idx = make_idx(PIECE_PLAIN);
+        let err_plain = fetch_with_backoff(&http, &format!("http://{addr}/zeros.mkv"), &plain_idx, &cache, &cue_v4, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err_plain.contains("пустые данные") && !err_plain.contains("TorrServer"), "got: {err_plain}");
+
+        // Non-zero mismatched bytes keep the normal block/cluster error.
+        let err_bad = fetch_with_backoff(&http, &format!("http://{addr}/garbage.mkv"), &ts_idx, &cache, &cue_v4, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(err_bad, "блок субтитров не найден");
+
+        srv.abort();
     }
 
     /// Manual read-only smoke test against a live HTTP MKV stream:

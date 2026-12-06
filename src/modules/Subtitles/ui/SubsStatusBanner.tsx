@@ -13,6 +13,7 @@ import {
   type ExactHintState,
   type ExactHintTimer,
 } from '../lib/exactHint'
+import { formatEmbeddedFailure } from '../lib/embeddedBanner'
 import { useSubsStore } from '../store/subsStore'
 
 const LABEL = {
@@ -71,22 +72,60 @@ export function SubsStatusBanner({ mediaId, llmEnabled, onChoose }: { mediaId: s
     mutationFn: () => api.annotSet(mediaId, true),
     onError: (e) => notify('error', errorText(e)),
   })
+  const retryEmbedded = useMutation({
+    mutationFn: () => api.subsEmbeddedRetry(mediaId),
+    onError: (e) => notify('error', errorText(e)),
+  })
 
   const chip = 'type-label-large pointer-events-auto rounded-[var(--md-sys-shape-corner-medium)] bg-[var(--md-sys-color-surface-container-high)] px-4 py-2'
   const growing = embedded?.phase === 'loading' || embedded?.phase === 'confirm'
+  const embeddedFailed = embedded?.phase === 'failed' ? embedded : null
   const items: React.ReactNode[] = []
   if (!llmEnabled) {
     items.push(<div key="llm" className={chip}>LLM не настроен: Настройки → «Модели ИИ»</div>)
   }
   if (status && status.state !== 'ready' && status.state !== 'none') {
     const pct = status.progress !== undefined ? ` ${Math.round(status.progress * 100)}%` : ''
+    const embeddedProgress =
+      status.state === 'downloading' && embedded?.phase === 'loading' && embedded.totalCues > 0
+        ? embedded.loadedCues > 0
+          ? `Докачиваю субтитры (${embedded.loadedCues}/${embedded.totalCues})…`
+          : `Загружаю встроенные субтитры (${embedded.loadedCues}/${embedded.totalCues})…`
+        : null
     items.push(
       <div key="st" className={chip}>
-        {status.message ?? LABEL[status.state]}{pct}
+        {embeddedProgress ?? `${status.message ?? LABEL[status.state]}${pct}`}
       </div>,
     )
   }
-  if (status?.state === 'none' && cueCount === 0) {
+  if (embeddedFailed) {
+    const failure = formatEmbeddedFailure(embeddedFailed)
+    items.push(
+      <div key="embedded-failed" className={`${chip} mx-3 flex max-w-lg flex-wrap items-center gap-3`}>
+        <div role="status" className="min-w-0 flex-1">
+          <p>{failure.headline}</p>
+          {failure.detail && (
+            <p className="type-body-medium break-words [overflow-wrap:anywhere] text-[var(--md-sys-color-on-surface-variant)]">
+              {failure.detail}
+            </p>
+          )}
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            variant="filled"
+            size="xs"
+            disabled={retryEmbedded.isPending}
+            onClick={() => retryEmbedded.mutate()}
+          >
+            {retryEmbedded.isPending ? 'Запускаю…' : failure.actionLabel}
+          </Button>
+          <Button variant="tonal" size="xs" onClick={onChoose}>
+            Выбрать другие…
+          </Button>
+        </div>
+      </div>,
+    )
+  } else if (status?.state === 'none' && cueCount === 0) {
     items.push(
       <div key="none" className={`${chip} flex items-center gap-3`}>
         <span>Английские субтитры не найдены</span>
