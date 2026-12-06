@@ -10,6 +10,8 @@ import {
   headerAnchorStyle,
   isInsideNotificationControls,
   liveToastTopOffset,
+  NOTIFICATION_VIRTUAL_THRESHOLD,
+  notificationListMaxHeight,
   notificationRouteLayout,
   registerNotificationTrigger,
   type ContainsTarget,
@@ -138,4 +140,14 @@ it('computes non-player live toast top offset below header trigger, topbar, or 7
   expect(liveToastTopOffset({ bottom: 0, height: 0 }, { bottom: 68, height: 68 })).toBe(76)
   expect(liveToastTopOffset(null, { bottom: 60, height: 60 })).toBe(68)
   expect(liveToastTopOffset(null, null)).toBe(76)
+})
+
+it('computes explicit scroll list max-height for WebKit across numeric, CSS and /player defaults', () => {
+  expect(NOTIFICATION_VIRTUAL_THRESHOLD).toBeGreaterThanOrEqual(20)
+  expect(notificationListMaxHeight(540)).toBe('480px')
+  // Clamps to 140px on tight viewports so at least one notification card stays readable.
+  expect(notificationListMaxHeight(160)).toBe('140px')
+  expect(notificationListMaxHeight('60vh')).toBe('max(140px, calc(60vh - 60px))')
+  // /player omits inline maxHeight (uses max-h-[60vh] class) and still gets an explicit list bound.
+  expect(notificationListMaxHeight(undefined)).toBe('max(140px, calc(60vh - 60px))')
 })

@@ -413,7 +413,6 @@ function Panel() {
   const [tab, setTab] = useState<ActivityTab>('all')
   const [hideCancelled, setHideCancelled] = useState(true)
   const [query, setQuery] = useState('')
-  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
 
   const allRows = useMemo(
     () => order.map((id) => jobs[id]).filter((j): j is CardJob => !!j),
@@ -546,7 +545,7 @@ function Panel() {
         </div>
       )}
 
-      <div ref={setScrollEl} className="stats-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="stats-scroll min-h-0 flex-auto overflow-y-auto overscroll-contain">
         {allRows.length === 0 ? (
           loading && !pageError ? (
             <div className="flex justify-center py-12">
@@ -593,10 +592,19 @@ function Panel() {
                   : 'Показать все'}
             </Button>
           </div>
-        ) : scrollEl ? (
+        ) : visibleRows.length <= 40 ? (
+          <div role="list" className="px-6 pb-4">
+            {visibleRows.map((job, index) => (
+              <JobRow key={job.id} job={job} isFirst={index === 0} isLast={index === visibleRows.length - 1} />
+            ))}
+          </div>
+        ) : (
           <Virtuoso
-            customScrollParent={scrollEl}
+            className="stats-scroll overscroll-contain"
+            style={{ height: 'min(520px, max(220px, calc(90vh - 260px)))' }}
             data={visibleRows}
+            initialItemCount={Math.min(10, visibleRows.length)}
+            defaultItemHeight={96}
             computeItemKey={(_, job) => job.id}
             overscan={200}
             components={{ List: CardsList }}
@@ -604,7 +612,7 @@ function Panel() {
               <JobRow job={job} isFirst={index === 0} isLast={index === visibleRows.length - 1} />
             )}
           />
-        ) : null}
+        )}
 
         {allRows.length > 0 && pageError && (
           <div className="mx-6 mb-4 flex flex-wrap items-center justify-between gap-2 rounded-[var(--md-sys-shape-corner-medium)] bg-[var(--md-sys-color-error-container)] px-4 py-2.5 text-[var(--md-sys-color-on-error-container)]">

@@ -112,7 +112,7 @@ function ExplainCard({ mediaId, onCard, onAsk, target }: Props & { target: Expla
         <IconButton icon="volume_up" label="Произношение" onClick={() => speak(target.span)} />
         <IconButton icon="close" label="Закрыть" onClick={close} />
       </div>
-      <div className="stats-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 pt-1 pb-3">
+      <div className="stats-scroll min-h-0 flex-auto overflow-y-auto overscroll-contain px-6 pt-1 pb-3">
         <div className="min-w-0 min-h-6 break-words [overflow-wrap:anywhere]">
           {translation && <span className="type-body-large text-[1.125rem] leading-snug">{translation}</span>}
           {e?.word_type && <div className="type-body-medium mt-1 text-[var(--md-sys-color-on-surface-variant)]">{e.word_type}</div>}

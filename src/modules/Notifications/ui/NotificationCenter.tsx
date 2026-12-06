@@ -13,6 +13,22 @@ const MAX_TOASTS = 3
 const TICK_MS = 250
 
 export const NOTIFICATION_PANEL_ID = 'notification-center-panel'
+/** Above this count the center switches from direct DOM rows to a fixed-height Virtuoso list. */
+export const NOTIFICATION_VIRTUAL_THRESHOLD = 40
+/** Header bar height reserved when deriving the scroll body's max-height/height for WebKit. */
+const NOTIFICATION_HEADER_PX = 60
+
+/**
+ * Computes the scroll body's max-height (or definite height when virtualized) so WKWebView never
+ * collapses an auto-height popover's flex-column body to 0 px.
+ */
+export function notificationListMaxHeight(panelMaxHeight: number | string | undefined): string {
+  if (typeof panelMaxHeight === 'number' && Number.isFinite(panelMaxHeight)) {
+    return `${Math.max(140, Math.round(panelMaxHeight - NOTIFICATION_HEADER_PX))}px`
+  }
+  const outer = typeof panelMaxHeight === 'string' && panelMaxHeight.trim() ? panelMaxHeight.trim() : '60vh'
+  return `max(140px, calc(${outer} - ${NOTIFICATION_HEADER_PX}px))`
+}
 
 /** The live warning stack (dis)appeared or was collapsed; the snackbar host re-reads its anchors. */
 export const WARNING_STACK_EVENT = 'smartsubs:warning-stack'
@@ -351,10 +367,11 @@ function LiveToasts({
   const cards = useRef(new Map<number, HTMLDivElement>())
   const hiding = useRef(new Set<number>())
   // A persistent top toast shares the header band; the stack must fit above the subtitle/control zone.
-  const hasTopToast = useSyncExternalStore(toastStore.subscribe, () => {
+  const getTopToast = () => {
     const toast = toastStore.get()
     return toast.message !== null && (toast.options.placement ?? 'bottom') === 'top'
-  })
+  }
+  const hasTopToast = useSyncExternalStore(toastStore.subscribe, getTopToast, getTopToast)
   const [fit, setFit] = useState<StackFit>(player ? 'checking' : 'fit')
   const [revision, setRevision] = useState(0)
   const [nonPlayerTop, setNonPlayerTop] = useState(76)
@@ -562,7 +579,7 @@ function Row({ n }: { n: AppNotification }) {
  */
 export function NotificationCenter() {
   const pathname = useRouterState({ select: (s) => s.location.pathname })
-  const headerTrigger = useSyncExternalStore(subscribeTriggers, getHeaderTriggerSnapshot)
+  const headerTrigger = useSyncExternalStore(subscribeTriggers, getHeaderTriggerSnapshot, getHeaderTriggerSnapshot)
   const items = useNotifications((s) => s.items)
   const open = useNotifications((s) => s.open)
   const setOpen = useNotifications((s) => s.setOpen)
@@ -668,8 +685,8 @@ function NotificationPanel({
   onClear: () => void
   onClose: () => void
 }) {
-  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
   const reversedItems = useMemo(() => [...items].reverse(), [items])
+  const listMaxHeight = notificationListMaxHeight(panelStyle.maxHeight)
 
   // Top-layer manual popover keeps the panel above CardIsland and other popovers while preserving exit animation.
   useLayoutEffect(() => {
@@ -689,7 +706,7 @@ function NotificationPanel({
       popover="manual"
       aria-label="Центр уведомлений"
       role="dialog"
-      className={`m3e-motion-pop fixed inset-auto z-[200] m-0 flex w-[min(90vw,420px)] flex-col border-0 bg-[var(--md-sys-color-surface-container-high)] p-0 text-[var(--md-sys-color-on-surface)] shadow-xl ${panelPositionClass}`}
+      className={`m3e-motion-pop fixed inset-auto z-[200] m-0 flex h-auto w-[min(90vw,420px)] flex-col overflow-hidden border-0 bg-[var(--md-sys-color-surface-container-high)] p-0 text-[var(--md-sys-color-on-surface)] shadow-xl ${panelPositionClass}`}
       style={panelStyle}
     >
       <div className="flex shrink-0 items-center gap-2 py-2 pr-2 pl-4">
@@ -708,22 +725,34 @@ function NotificationPanel({
           <div className="type-title-small text-[var(--md-sys-color-on-surface)]">Уведомлений пока нет</div>
           <div className="type-body-small">Здесь появятся предупреждения и ошибки.</div>
         </div>
-      ) : (
-        <div ref={setScrollEl} className="stats-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 pb-2">
-          {scrollEl && (
-            <Virtuoso
-              customScrollParent={scrollEl}
-              data={reversedItems}
-              computeItemKey={(_, n) => n.id}
-              overscan={200}
-              itemContent={(index, n) => (
-                <div className={index < reversedItems.length - 1 ? 'pb-1.5' : undefined}>
-                  <Row n={n} />
-                </div>
-              )}
-            />
-          )}
+      ) : reversedItems.length <= NOTIFICATION_VIRTUAL_THRESHOLD ? (
+        // Explicit maxHeight on a block scroller (no flex-1 / min-h-0): WKWebView collapses flex: 1 1 0%
+        // inside an auto/fit-content height popover to 0 px.
+        <div
+          className="stats-scroll overflow-x-hidden overflow-y-auto overscroll-contain px-2 pb-2"
+          style={{ maxHeight: listMaxHeight }}
+        >
+          <div className="flex flex-col gap-1.5">
+            {reversedItems.map((n) => (
+              <Row key={n.id} n={n} />
+            ))}
+          </div>
         </div>
+      ) : (
+        <Virtuoso
+          className="stats-scroll overflow-x-hidden overscroll-contain px-2"
+          style={{ height: listMaxHeight }}
+          data={reversedItems}
+          initialItemCount={Math.min(12, reversedItems.length)}
+          defaultItemHeight={76}
+          computeItemKey={(_, n) => n.id}
+          overscan={200}
+          itemContent={(index, n) => (
+            <div className={index < reversedItems.length - 1 ? 'pb-1.5' : 'pb-2'}>
+              <Row n={n} />
+            </div>
+          )}
+        />
       )}
     </div>
   )
