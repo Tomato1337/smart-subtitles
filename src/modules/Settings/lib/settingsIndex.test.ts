@@ -34,6 +34,14 @@ describe('searchSettings', () => {
     expect(results.map((r) => r.id)).toContain('subtitles.idleOpacity')
   })
 
+  test('indexes auto-update settings under system section', () => {
+    expect(searchSettings('автообновление').map((r) => r.id)).toContain('updates.autoCheck')
+    expect(searchSettings('проверить обновления').map((r) => r.id)).toContain('updates.check')
+    const byPath = searchSettings('updates.autoCheck')
+    expect(byPath[0]?.id).toBe('updates.autoCheck')
+    expect(byPath[0]?.section).toBe('system')
+  })
+
   test('finds hotkey actions by Russian label', () => {
     const hotkeys = hotkeyIndexItems([
       { id: 'playPause', label: 'Пауза / воспроизведение', combo: 'Space' },

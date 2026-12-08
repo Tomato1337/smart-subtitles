@@ -6,6 +6,7 @@ import { NotificationCenter, useNotificationEvents } from '@/modules/Notificatio
 import { useSessionEvents } from '@/modules/Session'
 import { useConfigEvents, useDepsCheck } from '@/modules/Settings'
 import { useInirTheme } from '@/modules/Theme'
+import { UpdateDialog, useUpdateEvents } from '@/modules/Updates'
 import { SnackbarHost } from './SnackbarHost'
 import { HomePage } from '@/pages/home'
 import { PlayerPage } from '@/pages/player'
@@ -21,6 +22,7 @@ function Root() {
   useDepsCheck()
   useInirTheme()
   useNotificationEvents()
+  useUpdateEvents()
   return (
     <>
       <Outlet />
@@ -29,6 +31,7 @@ function Root() {
       <CardsActivityPanel />
       <CardDraftModal />
       <NotificationCenter />
+      <UpdateDialog />
     </>
   )
 }

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
- AnkiCard, AnkiConnectionStatus, AnnotCost, AnnotEstimate, AnnotModel, AnnotStatus, AppConfig, AppNotification, CardJob, CardJobEditor, CardJobPage, CardPreview, CardsResult, Catalog, ChatMessage, ChatUsage, DepsStatus, EmbeddedState, Explanation, GeneratedImage, ImageRouteView, IndexModel, InirTheme, JobCursor, JobGrace, KnownWord, KnownWordResult, LlmPing, LlmProvider, ModelInfo, MonthlyUsage, NoteTypeView, NotifyLevel, OpenStream, PatternFilmExample, PatternOccurrence, PatternStat, SessionLoading, SessionState, SetupStatus, StatsOverview, StatsPeriod, SubCandidate, SubsCandidates, SubsList, SystemInfo, TorrentHealth, VocabInfo, WordDraft,
+ AnkiCard, AnkiConnectionStatus, AnnotCost, AnnotEstimate, AnnotModel, AnnotStatus, AppConfig, AppNotification, CardJob, CardJobEditor, CardJobPage, CardPreview, CardsResult, Catalog, ChatMessage, ChatUsage, DepsStatus, EmbeddedState, Explanation, GeneratedImage, ImageRouteView, IndexModel, InirTheme, JobCursor, JobGrace, KnownWord, KnownWordResult, LlmPing, LlmProvider, ModelInfo, MonthlyUsage, NoteTypeView, NotifyLevel, OpenStream, PatternFilmExample, PatternOccurrence, PatternStat, SessionLoading, SessionState, SetupStatus, StatsOverview, StatsPeriod, SubCandidate, SubsCandidates, SubsList, SystemInfo, TorrentHealth, UpdateState, VocabInfo, WordDraft,
 } from '@/common/types/ipc'
 import { logEvent } from './eventLog'
 
@@ -203,6 +203,12 @@ export const api = {
  notificationsPush: (level: NotifyLevel, message: string) => call<AppNotification>('notifications_push', { level, message }),
  notificationsRemove: (id: number) => call<void>('notifications_remove', { id }),
  notificationsClear: () => call<void>('notifications_clear'),
+
+ /** App auto-update state, check, install and skip commands. */
+ updateStatus: () => call<UpdateState>('update_status'),
+ updateCheck: () => call<UpdateState>('update_check'),
+ updateInstall: () => call<void>('update_install'),
+ updateSkip: (version: string) => call<UpdateState>('update_skip', { version }),
 }
 
 export type AppEvents = {
@@ -229,6 +235,7 @@ export type AppEvents = {
  'cards:grace': JobGrace
  toast: { message: string }
  'notification:added': AppNotification
+ 'update:state': UpdateState
 }
 
 export function onEvent<K extends keyof AppEvents>(name: K, cb: (payload: AppEvents[K]) => void): Promise<UnlistenFn> {

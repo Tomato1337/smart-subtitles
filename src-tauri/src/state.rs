@@ -38,6 +38,8 @@ pub struct AppState {
     pub models_dev: tokio::sync::Mutex<Option<(std::time::Instant, Arc<crate::llm::catalog::DevIndex>)>>,
     /// Latest timestamp each allowed Lampa origin posted `/api/session`.
     pub lampa_last_seen: Mutex<std::collections::HashMap<String, i64>>,
+    /// GitHub release auto-update runtime: state cache, serialized check/install, HTTP client.
+    pub updater: crate::updater::UpdateRuntime,
 }
 
 impl AppState {

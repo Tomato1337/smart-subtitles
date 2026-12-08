@@ -47,6 +47,7 @@
 - **Тяжёлое видео.** HDR → SDR через VAAPI, звук перекодируется в AAC, видео отдаётся потоком без скачивания файла целиком. Для торрента в плеере видны пиры, скорость и запас буфера.
 - **Мастер настройки и агенты.** При первом запуске мастер проводит по шагам; настроить приложение может и ваш LLM-агент (Claude Code, Codex, omp…) через локальный API, см. [Настройка через агента](#настройка-через-агента).
 - **Встроенная справка** (`H`): как читать подсветку, с живыми примерами; «Обзор возможностей» — экскурсия по плееру. Уведомления об ошибках собираются в центре уведомлений.
+- **Автообновление.** Приложение проверяет новые релизы на GitHub при запуске: на Windows, macOS и в AppImage устанавливает подписанное обновление само, а для пакетов Linux (`.rpm`, `.deb`, Arch) показывает ссылку на скачивание и готовую команду обновления.
 
 ## Как это устроено
 
@@ -117,7 +118,9 @@ sudo dnf install webkit2gtk4.1-devel librsvg2-devel libappindicator-gtk3-devel f
 | `smart-subtitle_<версия>_universal.dmg` | macOS, Apple Silicon и Intel | см. [Сборка для macOS](#сборка-для-macos), шаги 3 и далее |
 | `smart-subtitle_<версия>_x64-setup.exe` | Windows 10/11 | см. [Windows](#windows) |
 
-Сборки делает GitHub Actions (`.github/workflows/release.yml`) при пуше тега `v*` и прикладывает к черновику релиза. Ручной запуск workflow только собирает пакеты, они лежат в артефактах запуска.
+Сборки делает GitHub Actions (`.github/workflows/release.yml`) при пуше тега `v*` и прикладывает к черновику релиза вместе с подписанными артефактами автообновления и `latest.json`. Ручной запуск workflow только собирает неподписанные пакеты, они лежат в артефактах запуска.
+
+Приложение автоматически проверяет новые релизы на GitHub при запуске (отключается в «Настройки → Система → Обновления»). Сборки для Windows, macOS и Linux AppImage скачивают, проверяют криптографическую подпись и устанавливают обновление сами; в системных пакетах `.rpm`, `.deb` и Arch показывается список изменений, прямая ссылка на новый пакет и команда для `dnf`/`apt`/`pacman`.
 
 ### Из исходников
 
@@ -222,7 +225,8 @@ sudo dnf install ./src-tauri/target/release/bundle/rpm/smart-subtitle-0.1.0-1.x8
   "tutor": { "enabled": false },
   "learner": { "cefr": "A2" },
   "ffmpeg": { "vaapiDevice": "/dev/dri/renderD128" },
-  "server": { "port": 47800 }
+  "server": { "port": 47800 },
+  "updates": { "autoCheck": true, "skippedVersion": "" }
 }
 ```
 
@@ -239,6 +243,8 @@ sudo dnf install ./src-tauri/target/release/bundle/rpm/smart-subtitle-0.1.0-1.x8
 | `anki.*`, `images.*` | карточки и картинки, см. [Карточки Anki](#карточки-anki) |
 | `tutor.*` | необязательный аддон tutor |
 | `learner.cefr` | уровень ученика (A1–C2): от него зависит, что подсвечивать и как объяснять |
+| `updates.autoCheck` | проверять ли новые релизы на GitHub при запуске (`true` по умолчанию) |
+| `updates.skippedVersion` | версия без префикса `v`, для которой скрыт баннер обновления (пустая строка — ничего не пропущено) |
 
 Полный справочник полей с типами и значениями по умолчанию — в [`src-tauri/src/setup_guide.md`](src-tauri/src/setup_guide.md) (он же `/llms.txt`).
 
@@ -334,7 +340,7 @@ Tutor — необязательный аддон: его уровень CEFR, �
 ```
 src/                 фронтенд, архитектура FEOD: common → modules → pages → app
   modules/           Player, Subtitles, Watch, Anki, Cards, Explain, Agent, Patterns, Session,
-                     Settings, Hotkeys, Notifications, Tour, Theme
+                     Settings, Hotkeys, Notifications, Tour, Theme, Updates
 src-tauri/src/       бэкенд на Rust
   media/             ffprobe, ffmpeg-поток (copy / VAAPI / x264), клипы
   subs/              разбор SRT/ASS/VTT; источники: TorrServer, Lampa, MKV, OpenSubtitles; выбор, синхронизация
@@ -342,6 +348,7 @@ src-tauri/src/       бэкенд на Rust
   asr/               faster-whisper и выравнивание слов
   anki/              AnkiConnect, тип заметки, поля, индекс известных слов, очередь карточек, картинки, озвучка
   tutor/             необязательный аддон tutor
+  updater.rs         проверка релизов на GitHub, подписанное автообновление и инструкции для пакетов Linux
   setup.rs           мастер настройки и API для агентов; setup_guide.md — текст /llms.txt
   server.rs          HTTP-сервер для Lampa, видеопотока и агентов
   proc.rs            запуск ffmpeg, uv и omp одинаково на Linux, macOS и Windows

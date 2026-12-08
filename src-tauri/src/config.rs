@@ -256,6 +256,19 @@ impl Default for Ffmpeg { fn default() -> Self { Self { vaapi_device: "/dev/dri/
 pub struct Learner { pub cefr: String }
 impl Default for Learner { fn default() -> Self { Self { cefr: "A2".into() } } }
 
+/// GitHub release update checks: background check on startup and an optional skipped version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Updates {
+    pub auto_check: bool,
+    pub skipped_version: String,
+}
+impl Default for Updates {
+    fn default() -> Self {
+        Self { auto_check: true, skipped_version: String::new() }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -274,6 +287,7 @@ pub struct Config {
     pub torrserver: Torrserver,
     pub ffmpeg: Ffmpeg,
     pub learner: Learner,
+    pub updates: Updates,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -584,6 +598,25 @@ mod tests {
         assert_eq!(c.subtitles.idle_opacity, 0.36);
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v["subtitles"]["idleOpacity"], 0.36);
+    }
+
+    #[test]
+    fn updates_defaults_for_old_json_and_round_trips_camel_case() {
+        // An older config.json without `updates` keeps loading with autoCheck enabled.
+        let old: Config = serde_json::from_str(r#"{"server":{"port":47800}}"#).unwrap();
+        assert!(old.updates.auto_check);
+        assert!(old.updates.skipped_version.is_empty());
+
+        let partial: Config = serde_json::from_str(r#"{"updates":{"autoCheck":false}}"#).unwrap();
+        assert!(!partial.updates.auto_check);
+        assert!(partial.updates.skipped_version.is_empty());
+
+        let full: Config = serde_json::from_str(r#"{"updates":{"autoCheck":false,"skippedVersion":"0.6.0"}}"#).unwrap();
+        assert!(!full.updates.auto_check);
+        assert_eq!(full.updates.skipped_version, "0.6.0");
+        let v = serde_json::to_value(&full).unwrap();
+        assert_eq!(v["updates"]["autoCheck"], false);
+        assert_eq!(v["updates"]["skippedVersion"], "0.6.0");
     }
 
     fn percent_decode(s: &str) -> String {

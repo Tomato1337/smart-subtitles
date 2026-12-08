@@ -20,6 +20,7 @@ mod subs;
 mod theme;
 mod tutor;
 mod types;
+mod updater;
 mod vocab;
 
 use state::AppState;
@@ -107,6 +108,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             logs::vacuum();
             let cfg = config::Config::load()?;
@@ -134,6 +136,7 @@ pub fn run() {
                 asr: Default::default(),
                 models_dev: Default::default(),
                 lampa_last_seen: Default::default(),
+                updater: updater::UpdateRuntime::new(app.handle())?,
             });
             app.manage(st.clone());
 
@@ -154,6 +157,14 @@ pub fn run() {
             let s5 = st.clone();
             tauri::async_runtime::spawn(async move {
                 llm::catalog::models_dev(&s5).await;
+            });
+            let s_upd = st.clone();
+            tauri::async_runtime::spawn(async move {
+                updater::warm_platform(&s_upd).await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                if s_upd.cfg().updates.auto_check {
+                    let _ = updater::check(&s_upd, false).await;
+                }
             });
             let s3 = st.clone();
             tauri::async_runtime::spawn(async move {
@@ -266,6 +277,10 @@ pub fn run() {
             commands::setup_status,
             commands::deps_check,
             commands::system_info,
+            commands::update_status,
+            commands::update_check,
+            commands::update_install,
+            commands::update_skip,
             commands::open_dir,
             commands::open_url,
             commands::patterns_exposure,

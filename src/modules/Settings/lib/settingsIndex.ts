@@ -451,6 +451,23 @@ const CORE_ITEMS: SettingsIndexItem[] = [
 
   // ---- system ----
   item({
+    id: 'updates.check',
+    section: 'system',
+    title: 'Версия приложения и обновления',
+    description: 'Проверка новых релизов Smart Subtitles на GitHub и установка обновлений.',
+    keywords: ['обновления', 'автообновление', 'проверить обновления', 'версия', 'релиз', 'github', 'update', 'version'],
+    getStatus: ({ systemInfo }) =>
+      systemInfo?.version ? { label: `v${systemInfo.version}`, tone: 'neutral', icon: 'system_update' } : null,
+  }),
+  item({
+    id: 'updates.autoCheck',
+    section: 'system',
+    title: 'Проверять обновления при запуске',
+    description: 'Проверяет новые релизы на GitHub в фоне. При сбое сети не мешает работе.',
+    configKey: 'updates.autoCheck',
+    keywords: ['обновления', 'автообновление', 'проверить обновления', 'версия', 'запуск', 'autoCheck', 'update'],
+  }),
+  item({
     id: 'system.wizard',
     section: 'system',
     title: 'Мастер настройки',

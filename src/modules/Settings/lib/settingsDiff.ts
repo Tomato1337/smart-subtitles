@@ -114,7 +114,9 @@ export function diffConfig(draft: AppConfig, saved: AppConfig): SettingsDiff {
   check('torrserver.password', 'lampa', draft.torrserver.password === saved.torrserver.password)
   check('server.port', 'lampa', draft.server.port === saved.server.port)
 
-  // System & Tutor
+  // Updates, System & Tutor
+  check('updates.autoCheck', 'system', draft.updates.autoCheck === saved.updates.autoCheck)
+  check('updates.skippedVersion', 'system', draft.updates.skippedVersion === saved.updates.skippedVersion)
   check('ffmpeg.vaapiDevice', 'system', draft.ffmpeg.vaapiDevice === saved.ffmpeg.vaapiDevice)
   check('tutor.enabled', 'system', draft.tutor.enabled === saved.tutor.enabled)
   check('tutor.root', 'system', draft.tutor.root === saved.tutor.root)

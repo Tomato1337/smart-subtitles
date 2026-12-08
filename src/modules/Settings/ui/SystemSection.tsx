@@ -1,16 +1,47 @@
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { Button, Kbd, Switch, TextField, toast } from '@tomato1337/m3e-react'
+import { Button, Kbd, Spinner, Switch, TextField, toast } from '@tomato1337/m3e-react'
 import { notify } from '@/common/api/notify'
 import { api, errorText } from '@/common/api/tauri'
-import type { AppConfig, DepsStatus, SystemInfo } from '@/common/types/ipc'
+import type { AppConfig, DepsStatus, SystemInfo, UpdateState } from '@/common/types/ipc'
 import { keyLabel, useHotkeysStore } from '@/modules/Hotkeys'
+import { downloadPercent, useUpdateStore } from '@/modules/Updates'
 import { HighlightGuide, resetTour } from '@/modules/Watch'
 import { SECTION_META } from '../lib/sections'
 import { AppStatusChip, CopyBox, SectionHeader, SettingGroup, SettingRow, type ApplyConfig } from './SettingsPrimitives'
 
 /** Tutor's own note type: picked automatically when the add-on is switched on. */
 const TUTOR_NOTE_TYPE = 'EF Tutor — Vocab'
+
+function formatUpdateStatusSub(
+  updateState: UpdateState | null,
+  fallbackVersion: string | undefined,
+  skippedVersion: string,
+): string {
+  const version = updateState?.currentVersion || fallbackVersion
+  const prefix = version ? `v${version}` : 'v…'
+  if (!updateState || updateState.status === 'idle') {
+    return skippedVersion ? `${prefix} · Пропущена версия v${skippedVersion}` : prefix
+  }
+  switch (updateState.status) {
+    case 'checking':
+      return `${prefix} · Проверяю…`
+    case 'upToDate':
+      return `${prefix} · Установлена последняя версия`
+    case 'available':
+      return updateState.update.skipped
+        ? `${prefix} · Доступна версия v${updateState.update.version} (пропущена)`
+        : `${prefix} · Доступна версия v${updateState.update.version}`
+    case 'downloading': {
+      const pct = downloadPercent(updateState.downloaded, updateState.total)
+      return `${prefix} · Загружаю v${updateState.update.version}${pct !== null ? ` (${pct}%)` : ''}…`
+    }
+    case 'installing':
+      return `${prefix} · Устанавливаю v${updateState.update.version}…`
+    case 'error':
+      return `${prefix} · Ошибка проверки: ${updateState.message}`
+  }
+}
 
 export function SystemSection({
   cfg,
@@ -32,11 +63,16 @@ export function SystemSection({
   const meta = SECTION_META.system
   const [guideOpen, setGuideOpen] = useState(false)
   const guideKey = useHotkeysStore((s) => s.bindings.guide)
+  const updateState = useUpdateStore((s) => s.state)
+  const checkUpdates = useUpdateStore((s) => s.check)
+  const openUpdateDialog = useUpdateStore((s) => s.openDialog)
   const catalog = useQuery({ queryKey: ['anki-catalog'], queryFn: api.ankiCatalog, retry: false, staleTime: 30_000 })
   const typeList = catalog.data?.noteTypes ?? []
 
   const port = systemInfo?.listenPort ?? cfg.server.port
   const guideUrl = `http://127.0.0.1:${port}/llms.txt`
+  const checkingUpdates = updateState?.status === 'checking'
+  const updateStatusSub = formatUpdateStatusSub(updateState, systemInfo?.version, cfg.updates.skippedVersion)
 
   const setTutorEnabled = (enabled: boolean) => {
     // Turning an inherited primary back into an app-owned one must not leave it twice in the route.
@@ -61,6 +97,74 @@ export function SystemSection({
   return (
     <div className="flex flex-col gap-7">
       <SectionHeader title={meta.label} subtitle={meta.subtitle} icon={meta.icon} shape={meta.shape} tone={meta.tone} />
+
+      <SettingGroup title="Обновления">
+        <SettingRow
+          focusId="updates.check"
+          highlighted={focusId === 'updates.check'}
+          icon="system_update"
+          label="Версия приложения"
+          sub={updateStatusSub}
+          control={
+            updateState?.status === 'available' ? (
+              <>
+                <Button variant="text" icon="refresh" onClick={() => void checkUpdates(true)}>
+                  Проверить
+                </Button>
+                <Button
+                  variant={updateState.update.skipped ? 'tonal' : 'filled'}
+                  icon="system_update"
+                  onClick={openUpdateDialog}
+                >
+                  Обновить до v{updateState.update.version}
+                </Button>
+              </>
+            ) : updateState?.status === 'downloading' ? (
+              <Button variant="tonal" onClick={openUpdateDialog}>
+                <Spinner size={16} width={2} />
+                Загрузка v{updateState.update.version}
+              </Button>
+            ) : updateState?.status === 'installing' ? (
+              <Button variant="tonal" onClick={openUpdateDialog}>
+                <Spinner size={16} width={2} />
+                Установка v{updateState.update.version}
+              </Button>
+            ) : (
+              <Button
+                variant="tonal"
+                icon={checkingUpdates ? undefined : 'refresh'}
+                disabled={checkingUpdates}
+                onClick={() => void checkUpdates(true)}
+              >
+                {checkingUpdates ? (
+                  <>
+                    <Spinner size={16} width={2} />
+                    Проверяю…
+                  </>
+                ) : (
+                  'Проверить обновления'
+                )}
+              </Button>
+            )
+          }
+        />
+
+        <SettingRow
+          focusId="updates.autoCheck"
+          highlighted={focusId === 'updates.autoCheck'}
+          changed={changedKeys.has('updates.autoCheck')}
+          configKey="updates.autoCheck"
+          label="Проверять обновления при запуске"
+          sub="Проверяет новые релизы на GitHub в фоне. При сбое сети не мешает работе."
+          control={
+            <Switch
+              ariaLabel="Проверять обновления при запуске"
+              checked={cfg.updates.autoCheck}
+              onChange={(autoCheck) => set('updates', { autoCheck })}
+            />
+          }
+        />
+      </SettingGroup>
 
       <SettingGroup title="Помощь">
         <SettingRow

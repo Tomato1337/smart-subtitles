@@ -99,6 +99,30 @@ pub fn system_info(st: St<'_>) -> SystemInfo {
     }
 }
 
+/// Current auto-update state (platform mode, package kind, last check or install progress).
+#[tauri::command]
+pub async fn update_status(st: St<'_>) -> Res<crate::updater::UpdateState> {
+    Ok(crate::updater::status(&st).await)
+}
+
+/// Manually checks GitHub Releases for a newer version.
+#[tauri::command]
+pub async fn update_check(st: St<'_>) -> Res<crate::updater::UpdateState> {
+    crate::updater::check(&st, true).await
+}
+
+/// Downloads, verifies and installs the pending signed update, then restarts the app.
+#[tauri::command]
+pub async fn update_install(st: St<'_>) -> Res<()> {
+    crate::updater::install(&st).await
+}
+
+/// Persists `updates.skippedVersion` (or clears it when empty) and returns the updated state.
+#[tauri::command]
+pub async fn update_skip(st: St<'_>, version: String) -> Res<crate::updater::UpdateState> {
+    crate::updater::skip(&st, version).await
+}
+
 fn resolve_allowed_dir(kind: &str) -> Res<std::path::PathBuf> {
     match kind {
         "config" => Ok(crate::config::config_dir()),

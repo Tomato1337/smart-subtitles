@@ -67,6 +67,20 @@ pub(crate) fn validate_vaapi_device(dev: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn validate_skipped_version(version: &str) -> Result<(), String> {
+    if version.is_empty() {
+        return Ok(());
+    }
+    if version.len() > 64 || version.starts_with('v') || version.starts_with('V') {
+        return Err(format!(
+            "updates.skippedVersion: «{version}» — ожидается версия SemVer (например 0.6.0) без префикса v, не длиннее 64 символов"
+        ));
+    }
+    semver::Version::parse(version).map(|_| ()).map_err(|_| {
+        format!("updates.skippedVersion: «{version}» — ожидается корректная версия SemVer (например 0.6.0)")
+    })
+}
+
 pub(crate) fn validate_tutor_root(root: &str) -> Result<(), String> {
     if root.is_empty() {
         return Ok(());
@@ -209,6 +223,7 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
         return Err(format!("subtitles.idleOpacity: ожидается число от 0 до 1, получено {}", cfg.subtitles.idle_opacity));
     }
     validate_vaapi_device(&cfg.ffmpeg.vaapi_device)?;
+    validate_skipped_version(&cfg.updates.skipped_version)?;
     Ok(())
 }
 
@@ -516,6 +531,7 @@ pub(crate) async fn apply_locked(st: &Arc<AppState>, mut cfg: Config, by: By, cl
     .map_err(|e| format!("Не удалось проверить провайдера: {e}"))?;
     cfg.save().map_err(|e| format!("Не удалось сохранить config.json: {e}"))?;
     let vaapi_changed = old.ffmpeg.vaapi_device != cfg.ffmpeg.vaapi_device;
+    let skipped_changed = old.updates.skipped_version != cfg.updates.skipped_version;
     // The index has to be re-read when Anki-side settings changed; Tutor connectivity is not the index's business.
     let anki_changed = old.anki.url != cfg.anki.url
         || old.anki.deck != cfg.anki.deck
@@ -523,6 +539,9 @@ pub(crate) async fn apply_locked(st: &Arc<AppState>, mut cfg: Config, by: By, cl
         || serde_json::to_string(&old.anki.index_fields).ok() != serde_json::to_string(&cfg.anki.index_fields).ok();
     let restart = old.server.port != cfg.server.port;
     *st.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
+    if skipped_changed {
+        crate::updater::sync_skipped(st, &st.cfg().updates.skipped_version);
+    }
     if vaapi_changed {
         let ok = crate::vaapi_selftest(&st.cfg().ffmpeg.vaapi_device).await;
         st.vaapi_ok.store(ok, Ordering::Relaxed);
@@ -929,6 +948,33 @@ mod tests {
         assert!(validate(&cfg(r#"{"tutor":{"root":"/opt/tutor/../etc"}}"#)).is_err());
         assert!(validate(&cfg(r#"{"tutor":{"root":""}}"#)).is_ok());
         assert!(validate(&cfg(r#"{"tutor":{"root":"/opt/tutor"}}"#)).is_ok());
+    }
+
+    #[test]
+    fn updates_skipped_version_is_validated_and_patchable() {
+        for ok in ["", "0.6.0", "1.2.3-beta.1", "2.0.0+build.42"] {
+            let mut c = Config::default();
+            c.updates.skipped_version = ok.into();
+            assert!(validate(&c).is_ok(), "expected {ok:?} to be valid");
+        }
+        let too_long = format!("1.0.0-alpha.{}", "a".repeat(60));
+        for bad in ["v0.6.0", "V0.6.0", "0.6", "latest", " 0.6.0", "0.6.0 ", too_long.as_str()] {
+            let mut c = Config::default();
+            c.updates.skipped_version = bad.into();
+            let err = validate(&c).unwrap_err();
+            assert!(err.starts_with("updates.skippedVersion:"), "unexpected error for {bad:?}: {err}");
+        }
+        let patched = merge_patch(
+            &Config::default(),
+            serde_json::json!({"updates":{"autoCheck":false,"skippedVersion":"0.6.0"}}),
+        )
+        .unwrap();
+        assert!(!patched.updates.auto_check);
+        assert_eq!(patched.updates.skipped_version, "0.6.0");
+        assert!(validate(&patched).is_ok());
+
+        let reset = merge_patch(&patched, serde_json::json!({"updates":{"skippedVersion":null}})).unwrap();
+        assert_eq!(reset.updates.skipped_version, "");
     }
 
     #[test]

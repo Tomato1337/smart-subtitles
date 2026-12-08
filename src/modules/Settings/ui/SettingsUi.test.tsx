@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createRef } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, test, vi } from 'vitest'
+import type { StateCreator } from 'zustand/vanilla'
 import type { AnkiConnectionStatus, AppConfig, SystemInfo } from '@/common/types/ipc'
 import { SECTION_META } from '../lib/sections'
 import { describeAnkiCatalogStatus } from './AnkiSection'
@@ -11,9 +12,23 @@ import { OverviewSection } from './OverviewSection'
 import { SaveBar } from './SaveBar'
 import { SettingsNav } from './SettingsNav'
 import { SubsSection } from './SubsSection'
+import { SystemSection } from './SystemSection'
+import { useUpdateStore } from '@/modules/Updates'
+
+vi.mock('zustand', async () => {
+  const { createStore } = await vi.importActual<typeof import('zustand/vanilla')>('zustand/vanilla')
+  return {
+    create: (initializer: StateCreator<unknown>) => {
+      const store = createStore(initializer)
+      const useBound = (selector: (state: unknown) => unknown = (s) => s) => selector(store.getState())
+      return Object.assign(useBound, store)
+    },
+  }
+})
 
 vi.mock('@/modules/Hotkeys', () => ({
   HOTKEY_ACTIONS: [],
+  keyLabel: (k: string) => k,
   useHotkeysStore: (sel: (s: { bindings: Record<string, string | null> }) => unknown) => sel({ bindings: {} }),
 }))
 vi.mock('@/modules/Cards', () => ({
@@ -64,6 +79,7 @@ const sampleConfig: AppConfig = {
   torrserver: { baseUrl: '', username: '', password: '' },
   ffmpeg: { vaapiDevice: '/dev/dri/renderD128' },
   learner: { cefr: 'B1' },
+  updates: { autoCheck: true, skippedVersion: '' },
 }
 
 describe('Settings UI regression tests', () => {
@@ -188,5 +204,109 @@ describe('Settings UI regression tests', () => {
     expect(hubRaw).toContain('max-w-[920px]')
     expect(hubRaw).toContain("out.subs = { kind: 'warning' }")
     expect(hubRaw).toContain('reconcileDraftAfterSave')
+  })
+
+  test('SystemSection renders Обновления group with version status, actions, and autoCheck switch', () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const sysInfo: SystemInfo = {
+      version: '0.5.3',
+      configDir: '~/.config/smart-subtitle',
+      logsDir: '~/.config/smart-subtitle/logs',
+      vaapiOk: true,
+      listenPort: 47800,
+      lampaLastSeen: {},
+    }
+
+    useUpdateStore.setState({
+      state: { status: 'upToDate', currentVersion: '0.5.3', mode: 'selfUpdate', packageKind: null, checkedAt: 1 },
+      dialogOpen: false,
+      bannerDismissedVersion: null,
+    })
+    const upToDateHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemSection
+          cfg={sampleConfig}
+          set={() => {}}
+          systemInfo={sysInfo}
+          changedKeys={new Set(['updates.autoCheck'])}
+          onOpenWizard={() => {}}
+        />
+      </QueryClientProvider>,
+    )
+    expect(upToDateHtml).toContain('Обновления')
+    expect(upToDateHtml).toContain('Версия приложения')
+    expect(upToDateHtml).toContain('v0.5.3 · Установлена последняя версия')
+    expect(upToDateHtml).toContain('Проверить обновления')
+    expect(upToDateHtml).toContain('Проверять обновления при запуске')
+    expect(upToDateHtml).toContain('updates.autoCheck')
+
+    useUpdateStore.setState({
+      state: {
+        status: 'available',
+        currentVersion: '0.5.3',
+        mode: 'selfUpdate',
+        packageKind: null,
+        update: {
+          currentVersion: '0.5.3',
+          version: '0.6.0',
+          pubDate: null,
+          notes: '',
+          releaseUrl: 'https://github.com/Tomato1337/smart-subtitles/releases/tag/v0.6.0',
+          mode: 'selfUpdate',
+          packageKind: null,
+          downloadUrl: null,
+          installCommand: null,
+          skipped: true,
+        },
+        checkedAt: 2,
+      },
+      dialogOpen: false,
+      bannerDismissedVersion: null,
+    })
+    const availHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemSection
+          cfg={sampleConfig}
+          set={() => {}}
+          systemInfo={sysInfo}
+          changedKeys={new Set()}
+          onOpenWizard={() => {}}
+        />
+      </QueryClientProvider>,
+    )
+    expect(availHtml).toContain('Доступна версия v0.6.0 (пропущена)')
+    expect(availHtml).toContain('Обновить до v0.6.0')
+    expect(availHtml).toContain('Проверить')
+
+    useUpdateStore.setState({
+      state: { status: 'checking', currentVersion: '0.5.3', mode: 'selfUpdate', packageKind: null },
+    })
+    const checkingHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemSection cfg={sampleConfig} set={() => {}} systemInfo={sysInfo} changedKeys={new Set()} onOpenWizard={() => {}} />
+      </QueryClientProvider>,
+    )
+    expect(checkingHtml).toContain('v0.5.3 · Проверяю…')
+    expect(checkingHtml).toContain('disabled=""')
+
+    useUpdateStore.setState({
+      state: {
+        status: 'error',
+        currentVersion: '0.5.3',
+        mode: 'selfUpdate',
+        packageKind: null,
+        message: 'GitHub недоступен',
+        checkedAt: 3,
+      },
+    })
+    const errorHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemSection cfg={sampleConfig} set={() => {}} systemInfo={sysInfo} changedKeys={new Set()} onOpenWizard={() => {}} />
+      </QueryClientProvider>,
+    )
+    expect(errorHtml).toContain('v0.5.3 · Ошибка проверки: GitHub недоступен')
+    expect(errorHtml).toContain('Проверить обновления')
+
+    useUpdateStore.setState({ state: null, dialogOpen: false, bannerDismissedVersion: null })
   })
 })

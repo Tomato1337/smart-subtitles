@@ -8,6 +8,7 @@ import { notify } from '@/common/api/notify'
 import { api, errorText, type RecentMedia } from '@/common/api/tauri'
 import { CardsActivityButton } from '@/modules/Cards'
 import { NotificationHeaderButton } from '@/modules/Notifications'
+import { UpdateBanner } from '@/modules/Updates'
 import {
   formatRemainingMinutes,
   getSettingsAttentionLevel,
@@ -409,6 +410,8 @@ export function HomeScreen({ onOpenWizard = () => {} }: { onOpenWizard?: () => v
             </div>
           )}
         </Presence>
+
+        {!loading && <UpdateBanner />}
       </div>
 
       <RecentSection

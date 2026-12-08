@@ -45,6 +45,7 @@ function makeConfig(): AppConfig {
     torrserver: { baseUrl: '', username: '', password: '' },
     ffmpeg: { vaapiDevice: '/dev/dri/renderD128' },
     learner: { cefr: 'B1' },
+    updates: { autoCheck: true, skippedVersion: '' },
   }
 }
 
@@ -118,5 +119,19 @@ describe('diffConfig', () => {
     const editedDuringSave = makeConfig()
     editedDuringSave.anki.deck = 'Edited While Saving'
     expect(reconcileDraftAfterSave(editedDuringSave, saved)).toBe(editedDuringSave)
+  })
+
+  test('tracks updates.autoCheck and updates.skippedVersion under system section', () => {
+    const saved = makeConfig()
+    const draft = makeConfig()
+    draft.updates.autoCheck = false
+    draft.updates.skippedVersion = '0.6.0'
+
+    const diff = diffConfig(draft, saved)
+    expect(diff.dirty).toBe(true)
+    expect(diff.changedKeys.has('updates.autoCheck')).toBe(true)
+    expect(diff.changedKeys.has('updates.skippedVersion')).toBe(true)
+    expect(diff.changedBySection.system).toBe(2)
+    expect(diff.restartRequired).toBe(false)
   })
 })

@@ -549,6 +549,29 @@ export type MonthlyUsage = {
  byModel: ModelUsageRow[]
 }
 
+export type UpdateMode = 'selfUpdate' | 'externalPackage'
+export type LinuxPackageKind = 'rpm' | 'deb' | 'arch' | 'unknown'
+export type UpdateInfo = {
+ currentVersion: string
+ version: string
+ pubDate: string | null
+ notes: string
+ releaseUrl: string
+ mode: UpdateMode
+ packageKind: LinuxPackageKind | null
+ downloadUrl: string | null
+ installCommand: string | null
+ skipped: boolean
+}
+export type UpdateState =
+ | { status: 'idle'; currentVersion: string; mode: UpdateMode; packageKind: LinuxPackageKind | null }
+ | { status: 'checking'; currentVersion: string; mode: UpdateMode; packageKind: LinuxPackageKind | null }
+ | { status: 'upToDate'; currentVersion: string; mode: UpdateMode; packageKind: LinuxPackageKind | null; checkedAt: number }
+ | { status: 'available'; currentVersion: string; mode: UpdateMode; packageKind: LinuxPackageKind | null; update: UpdateInfo; checkedAt: number }
+ | { status: 'downloading'; currentVersion: string; mode: UpdateMode; packageKind: LinuxPackageKind | null; update: UpdateInfo; downloaded: number; total: number | null }
+ | { status: 'installing'; currentVersion: string; mode: UpdateMode; packageKind: LinuxPackageKind | null; update: UpdateInfo }
+ | { status: 'error'; currentVersion: string; mode: UpdateMode; packageKind: LinuxPackageKind | null; message: string; update?: UpdateInfo | null; checkedAt: number }
+
 /** `~/.config/smart-subtitle/config.json` (Rust `config::Config`). */
 export type AppConfig = {
  server: { port: number }
@@ -565,6 +588,7 @@ export type AppConfig = {
  torrserver: { baseUrl: string; username: string; password: string }
  ffmpeg: { vaapiDevice: string }
  learner: { cefr: string }
+ updates: { autoCheck: boolean; skippedVersion: string }
 }
 
 /** Toast level ("Настройки сохранены" stays an untracked Snackbar, so it is not a level). */

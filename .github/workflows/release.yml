@@ -1,8 +1,8 @@
 # Builds every package:
 #   Fedora .rpm, Debian/Ubuntu .deb, AppImage, Arch .pkg.tar.zst (repacked .deb), macOS universal .dmg,
-#   Windows NSIS installer.
+#   Windows NSIS installer, plus signed Tauri updater bundles and latest.json on v* tags.
 # A pushed tag `v*` (e.g. `git tag v0.1.0 && git push origin v0.1.0`) attaches them to one draft release.
-# A manual run only builds: the packages land in the run's artifacts.
+# A manual run only builds unsigned packages: they land in the run's artifacts.
 name: Release
 
 on:
@@ -14,14 +14,18 @@ permissions:
   contents: read
 
 jobs:
-  # Tag mismatch must fail fast before building all target platforms.
+  # Tag mismatch or missing signing key must fail fast before building all target platforms.
   verify-tag:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - env:
+      - id: check
+        env:
           TAG: ${{ github.ref_name }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           # Packages are named after the app version: a tag that disagrees would ship 0.1.0 files as v0.2.0.
           version=$(jq -r .version src-tauri/tauri.conf.json)
@@ -29,6 +33,11 @@ jobs:
             echo "::error::Тег $TAG не совпадает с версией $version в src-tauri/tauri.conf.json"
             exit 1
           fi
+          if [ "$HAS_SIGNING_KEY" != "true" ]; then
+            echo "::error::Секрет TAURI_SIGNING_PRIVATE_KEY не задан в настройках репозитория — подпись артефактов автообновления невозможна"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   fedora:
     needs: verify-tag
@@ -75,7 +84,17 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build signed release bundles
+        if: github.ref_type == 'tag'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          args: --bundles deb,appimage --config src-tauri/tauri.updater.conf.json
+      - name: Build unsigned bundles
+        if: github.ref_type != 'tag'
+        uses: tauri-apps/tauri-action@v0
         with:
           args: --bundles deb,appimage
       - uses: actions/upload-artifact@v4
@@ -86,6 +105,11 @@ jobs:
         with:
           name: appimage
           path: src-tauri/target/release/bundle/appimage/*.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-sig
+          path: src-tauri/target/release/bundle/appimage/*.AppImage.sig
+          if-no-files-found: ignore
 
   arch:
     needs: [verify-tag, debian]
@@ -133,13 +157,30 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build signed release bundles
+        if: github.ref_type == 'tag'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          args: --bundles app,dmg --target universal-apple-darwin --config src-tauri/tauri.updater.conf.json
+      - name: Build unsigned bundles
+        if: github.ref_type != 'tag'
+        uses: tauri-apps/tauri-action@v0
         with:
           args: --bundles app,dmg --target universal-apple-darwin
       - uses: actions/upload-artifact@v4
         with:
           name: dmg
           path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-updater
+          path: |
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
+          if-no-files-found: ignore
 
   windows:
     needs: verify-tag
@@ -156,17 +197,32 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build signed release bundles
+        if: github.ref_type == 'tag'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          args: --bundles nsis --config src-tauri/tauri.updater.conf.json
+      - name: Build unsigned bundles
+        if: github.ref_type != 'tag'
+        uses: tauri-apps/tauri-action@v0
         with:
           args: --bundles nsis
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: src-tauri/target/release/bundle/nsis/*-setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-sig
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe.sig
+          if-no-files-found: ignore
 
   # Only this job receives contents:write so untrusted build steps never hold write tokens.
   release:
-    needs: [fedora, debian, arch, macos, windows]
+    needs: [verify-tag, fedora, debian, arch, macos, windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -176,18 +232,102 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate and validate updater manifest
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          find_one() {
+            local pattern="$1"
+            local matches=()
+            shopt -s nullglob
+            for p in artifacts/$pattern; do
+              matches+=("$p")
+            done
+            shopt -u nullglob
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "::error::Ожидался ровно 1 файл по шаблону artifacts/$pattern, найдено: ${#matches[@]}" >&2
+              exit 1
+            fi
+            printf '%s' "${matches[0]}"
+          }
+
+          read_sig() {
+            local asset="$1"
+            local sig_file="${asset}.sig"
+            if [ ! -s "$sig_file" ]; then
+              echo "::error::Отсутствует или пуста подпись $sig_file" >&2
+              exit 1
+            fi
+            tr -d '\r\n' < "$sig_file"
+          }
+
+          win_file=$(find_one '*-setup.exe')
+          mac_file=$(find_one '*.app.tar.gz')
+          lin_file=$(find_one '*.AppImage')
+
+          win_name=$(basename "$win_file")
+          mac_name=$(basename "$mac_file")
+          lin_name=$(basename "$lin_file")
+
+          win_sig=$(read_sig "$win_file")
+          mac_sig=$(read_sig "$mac_file")
+          lin_sig=$(read_sig "$lin_file")
+
+          version="${VERSION:-${TAG#v}}"
+          pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          base_url="https://github.com/${GH_REPO}/releases/download/${TAG}"
+          notes="Smart Subtitles ${TAG}. Подробный список изменений доступен на странице релиза GitHub."
+
+          jq -n \
+            --arg version "$version" \
+            --arg notes "$notes" \
+            --arg pub_date "$pub_date" \
+            --arg win_url "${base_url}/${win_name}" \
+            --arg win_sig "$win_sig" \
+            --arg mac_url "${base_url}/${mac_name}" \
+            --arg mac_sig "$mac_sig" \
+            --arg lin_url "${base_url}/${lin_name}" \
+            --arg lin_sig "$lin_sig" \
+            '{
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              platforms: {
+                "windows-x86_64": { signature: $win_sig, url: $win_url },
+                "darwin-aarch64": { signature: $mac_sig, url: $mac_url },
+                "darwin-x86_64":  { signature: $mac_sig, url: $mac_url },
+                "linux-x86_64":   { signature: $lin_sig, url: $lin_url }
+              }
+            }' > artifacts/latest.json
+
+          jq -e '
+            . as $root |
+            ($root.version | type == "string" and length > 0) and
+            ($root.pub_date | type == "string" and length > 0) and
+            ($root.notes | type == "string" and length > 0) and
+            (["windows-x86_64", "darwin-aarch64", "darwin-x86_64", "linux-x86_64"] | all(. as $p |
+              ($root.platforms[$p].url | type == "string" and startswith("https://github.com/") and length > 0) and
+              ($root.platforms[$p].signature | type == "string" and length > 0)
+            ))
+          ' artifacts/latest.json > /dev/null
       - name: Create draft release and upload packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          (cd artifacts && sha256sum * > SHA256SUMS.txt)
+          set -euo pipefail
+          rm -f artifacts/SHA256SUMS.txt
+          (cd artifacts && LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
           id=$(gh api "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
           if [ -z "$id" ]; then
             # The id comes from the create response itself: the release list lags behind a fresh draft.
             id=$(gh api --method POST "repos/$GH_REPO/releases" -f tag_name="$TAG" -f name="Smart Subtitles $TAG" -F draft=true \
-              -f body='Fedora — `.rpm`, Debian/Ubuntu — `.deb`, любой Linux — `.AppImage`, Arch — `.pkg.tar.zst`, macOS (Apple Silicon и Intel) — `.dmg`, Windows — `-setup.exe`. Checksums: `SHA256SUMS.txt`. Установка описана в README.' \
+              -f body='Fedora — `.rpm`, Debian/Ubuntu — `.deb`, любой Linux — `.AppImage`, Arch — `.pkg.tar.zst`, macOS (Apple Silicon и Intel) — `.dmg`, Windows — `-setup.exe`. Манифест автообновления: `latest.json`, контрольные суммы: `SHA256SUMS.txt`. Установка описана в README.' \
               --jq .id)
           fi
           if [ -z "$id" ]; then
@@ -196,7 +336,13 @@ jobs:
           fi
           for f in artifacts/*; do
             [ -f "$f" ] || continue
-            gh api --method POST -H 'Content-Type: application/octet-stream' \
-              "https://uploads.github.com/repos/${GH_REPO}/releases/${id}/assets?name=$(basename "$f")" \
+            name=$(basename "$f")
+            ctype='application/octet-stream'
+            case "$name" in
+              *.json) ctype='application/json' ;;
+              *.txt|*.sig) ctype='text/plain; charset=utf-8' ;;
+            esac
+            gh api --method POST -H "Content-Type: $ctype" \
+              "https://uploads.github.com/repos/${GH_REPO}/releases/${id}/assets?name=${name}" \
               --input "$f" > /dev/null
           done
