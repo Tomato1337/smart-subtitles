@@ -214,26 +214,47 @@ async fn configured_proxy_addrs(scheme: &str, host: &str) -> Vec<std::net::Socke
     addrs
 }
 
-pub(crate) fn remote_addr_allowed(remote: Option<std::net::SocketAddr>, proxy_addrs: &[std::net::SocketAddr]) -> bool {
-    match remote {
-        None => true,
-        Some(a) => is_public_ip(a.ip()) || proxy_addrs.contains(&a),
+/// Fake-IP pools used by transparent TUN VPN clients (Clash Verge / Mihomo, sing-box, Surge):
+/// RFC 2544 (`198.18.0.0/15`) for IPv4 and Mihomo's default `fdfe:dcba:9876::/64` for IPv6.
+/// Only permitted when obtained by resolving a public domain name (never as a literal URL IP).
+pub(crate) fn is_tun_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] & 0xfe) == 18
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_tun_fake_ip(std::net::IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            s[0] == 0xfdfe && s[1] == 0xdcba && s[2] == 0x9876 && s[3] == 0
+        }
     }
 }
 
-fn is_allowed_resolved_ip(ip: std::net::IpAddr, has_proxy: bool) -> bool {
-    if is_public_ip(ip) {
-        return true;
-    }
-    if has_proxy {
-        if let std::net::IpAddr::V4(v4) = ip {
-            let o = v4.octets();
-            if o[0] == 198 && (o[1] & 0xfe) == 18 {
-                return true;
-            }
+#[cfg(test)]
+pub(crate) fn remote_addr_allowed(remote: Option<std::net::SocketAddr>, proxy_addrs: &[std::net::SocketAddr]) -> bool {
+    remote_addr_allowed_for(remote, proxy_addrs, false)
+}
+
+pub(crate) fn remote_addr_allowed_for(
+    remote: Option<std::net::SocketAddr>,
+    proxy_addrs: &[std::net::SocketAddr],
+    allow_tun_fake_ip: bool,
+) -> bool {
+    match remote {
+        None => true,
+        Some(a) => {
+            is_public_ip(a.ip())
+                || proxy_addrs.contains(&a)
+                || (allow_tun_fake_ip && is_tun_fake_ip(a.ip()))
         }
     }
-    false
+}
+
+fn is_allowed_resolved_ip(ip: std::net::IpAddr, _has_proxy: bool) -> bool {
+    is_public_ip(ip) || is_tun_fake_ip(ip)
 }
 
 pub(crate) async fn validate_poster_url_with(raw: &str, has_proxy: bool) -> Result<url::Url, String> {
@@ -310,10 +331,11 @@ pub(crate) async fn read_capped_image(mut r: reqwest::Response, url: &str) -> Re
 
 async fn fetch(st: &AppState, url: &str) -> Result<Vec<u8>, String> {
     let parsed = validate_poster_url(url).await?;
+    let is_domain = matches!(parsed.host(), Some(url::Host::Domain(_)));
     let host = parsed.host_str().unwrap_or("");
     let proxy_addrs = configured_proxy_addrs(parsed.scheme(), host).await;
     let r = st.untrusted_http.get(parsed).timeout(Duration::from_secs(15)).send().await.map_err(|e| e.to_string())?;
-    if !remote_addr_allowed(r.remote_addr(), &proxy_addrs) {
+    if !remote_addr_allowed_for(r.remote_addr(), &proxy_addrs, is_domain) {
         return Err(format!("{url}: ответ с непубличного адреса"));
     }
     read_capped_image(r, url).await
@@ -457,5 +479,29 @@ mod tests {
             Some("localhost,127.0.0.1"),
         );
         assert!(bypassed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tun_fake_ip_allowed_only_for_resolved_domains_never_literal_ips() {
+        // Literal fake-IP URLs remain blocked by SSRF guard.
+        assert!(validate_poster_url("https://198.18.1.98/poster.jpg").await.is_err());
+        assert!(validate_poster_url("https://[fdfe:dcba:9876::1]/poster.jpg").await.is_err());
+
+        // Resolved domain answers in TUN fake-IP ranges work even without HTTP_PROXY env vars.
+        let fake_v4: std::net::IpAddr = "198.18.1.98".parse().unwrap();
+        let fake_v6: std::net::IpAddr = "fdfe:dcba:9876::12".parse().unwrap();
+        let lan: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        let meta: std::net::IpAddr = "169.254.169.254".parse().unwrap();
+
+        assert!(is_allowed_resolved_ip(fake_v4, false));
+        assert!(is_allowed_resolved_ip(fake_v6, false));
+        assert!(!is_allowed_resolved_ip(lan, false));
+        assert!(!is_allowed_resolved_ip(meta, false));
+
+        assert!(remote_addr_allowed_for(Some(std::net::SocketAddr::new(fake_v4, 443)), &[], true));
+        assert!(remote_addr_allowed_for(Some(std::net::SocketAddr::new(fake_v6, 443)), &[], true));
+        assert!(!remote_addr_allowed_for(Some(std::net::SocketAddr::new(fake_v4, 443)), &[], false));
+        assert!(!remote_addr_allowed_for(Some(std::net::SocketAddr::new(lan, 443)), &[], true));
+        assert!(!remote_addr_allowed_for(Some(std::net::SocketAddr::new(meta, 80)), &[], true));
     }
 }
