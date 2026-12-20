@@ -1,5 +1,5 @@
 import { errorText } from '@/common/api/tauri'
-import { codecFromInit, evictions, rangeAt, takeAppend, toRanges, type Range } from './mseBuffer'
+import { codecFromInit, evictions, isHevcCodec, rangeAt, takeAppend, toRanges, type Range } from './mseBuffer'
 
 /** Seconds kept behind the playhead. */
 const BACK = 90
@@ -50,10 +50,12 @@ function merge(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
   * moves `currentTime`; only seeks outside restart ffmpeg. Segments carry absolute timestamps, hence media time
   * equals absolute movie time.
   */
+export type OpenStreamOpts = { forceTranscode?: boolean }
+
 export class MseStream {
  private readonly video: HTMLVideoElement
  private readonly duration: number
- private readonly openUrl: (t: number) => Promise<string>
+ private readonly openUrl: (t: number, opts?: OpenStreamOpts) => Promise<string>
  private readonly onError: (msg: string) => void
  private ms: MediaSource | null = null
  private objUrl = ''
@@ -90,11 +92,17 @@ export class MseStream {
  private lastDataAt = 0
  /** Set when a stream error is unrecoverable without a manual seek/restart. */
  private fatal = false
+ /** Active MSE codec string; used to auto-fallback from HEVC passthrough if the decoder rejects it. */
+ private activeCodec = ''
+ /** Set once at least one frame decoded cleanly for the current MediaSource. */
+ private decodedFrame = false
+ /** Forces H.264 transcoding after an HEVC passthrough rejection or initial decode failure. */
+ private forceTranscode = false
 
  constructor(
   video: HTMLVideoElement,
   duration: number,
-  openUrl: (t: number) => Promise<string>,
+  openUrl: (t: number, opts?: OpenStreamOpts) => Promise<string>,
   onError: (msg: string) => void,
  ) {
   this.video = video
@@ -126,6 +134,8 @@ export class MseStream {
   const ms = new MediaSource()
   this.ms = ms
   this.sb = null
+  this.activeCodec = ''
+  this.decodedFrame = false
   if (this.objUrl) URL.revokeObjectURL(this.objUrl)
   this.objUrl = URL.createObjectURL(ms)
   this.sourceOpen = new Promise<void>((resolve) => {
@@ -146,7 +156,14 @@ export class MseStream {
    * after it. Rebuild it and stream again from just past the broken spot.
    */
  private readonly onVideoError = () => {
-  if (!this.ms || this.video.error?.code !== MediaError.MEDIA_ERR_DECODE) return
+  const code = this.video.error?.code
+  if (!this.ms || !code) return
+  if (!this.forceTranscode && !this.decodedFrame && isHevcCodec(this.activeCodec)) {
+   this.forceTranscode = true
+   this.rebuild(this.position, !this.video.paused)
+   return
+  }
+  if (code !== MediaError.MEDIA_ERR_DECODE) return
   const now = Date.now()
   this.errorTimes = [...this.errorTimes.filter((x) => now - x < ERROR_WINDOW_MS), now]
   if (this.errorTimes.length > MAX_ERRORS) {
@@ -178,6 +195,7 @@ export class MseStream {
 
  private readonly rememberTime = () => {
   if (this.pendingSeek || this.video.error || this.video.readyState === 0) return
+  if (this.video.readyState >= 2 && this.video.videoWidth > 0) this.decodedFrame = true
   const t = this.video.currentTime
   if (t > this.position) this.fails = 0
   this.position = t
@@ -249,7 +267,7 @@ export class MseStream {
  /** Called every 100 ms by the controller: stall handling + eviction (eviction at most every 5 s). */
  maintain(): void {
   const ms = this.ms
-  if (!ms) return
+  if (!ms || ms.readyState === 'closed' || this.fatal) return
   const ct = this.currentTime()
   this.healStall(ct)
   if (this.paused && this.ahead() < READ_AHEAD * 0.6 && this.pendingBytes < PENDING_LIMIT) this.setFlow(false)
@@ -306,9 +324,14 @@ export class MseStream {
  /** Range the current stream is feeding: the one under the playhead, else a following one within a hole. */
  private liveRange(): Range | null {
   const sb = this.sb
-  if (!sb) return null
+  if (!sb || !this.ms || this.ms.readyState === 'closed') return null
+  let rs: Range[]
+  try {
+   rs = toRanges(sb.buffered)
+  } catch {
+   return null
+  }
   const ct = this.currentTime()
-  const rs = toRanges(sb.buffered)
   const here = rangeAt(rs, ct)
   if (here) return here
   return rs.filter((r) => r[0] > ct && r[0] - ct <= GAP_JUMP).sort((a, b) => a[0] - b[0])[0] ?? null
@@ -379,7 +402,7 @@ export class MseStream {
    */
  private async load(t: number, autoplay: boolean, seek = true): Promise<void> {
   const ms = this.ms
-  if (!ms) return
+  if (!ms || ms.readyState === 'closed' || this.fatal) return
   const g = ++this.gen
   const ctrl = new AbortController()
   this.ctrl?.abort()
@@ -433,13 +456,13 @@ export class MseStream {
     const codec = codecFromInit(head)
     if (!codec) {
      if (head.length > INIT_LIMIT) {
-      this.failFatal('В потоке нет avcC')
+      this.failFatal('В потоке нет заголовка видео (avcC/hvcC)')
       ctrl.abort()
       return
      }
      continue
     }
-    if (!(await this.attach(ms, g, codec))) return
+    if (!(await this.attach(ms, g, codec, t, autoplay))) return
     const init = head
     head = null
     this.enqueue(init)
@@ -488,7 +511,7 @@ export class MseStream {
  private async connect(g: number, t: number, ctrl: AbortController): Promise<Response | null> {
   let url: string
   try {
-   url = await this.openUrl(t)
+   url = await this.openUrl(t, this.forceTranscode ? { forceTranscode: true } : undefined)
   } catch (e) {
    if (g === this.gen) {
     this.streaming = false
@@ -508,12 +531,18 @@ export class MseStream {
  }
 
  /** Creates the SourceBuffer for `codec` once the MediaSource is open. */
- private async attach(ms: MediaSource, g: number, codec: string): Promise<boolean> {
+ private async attach(ms: MediaSource, g: number, codec: string, t: number, autoplay: boolean): Promise<boolean> {
   await this.sourceOpen
   if (g !== this.gen) return false
   try {
    this.sb = ms.addSourceBuffer(codec)
+   this.activeCodec = codec
   } catch (e) {
+   if (!this.forceTranscode && isHevcCodec(codec)) {
+    this.forceTranscode = true
+    this.rebuild(t, autoplay)
+    return false
+   }
    this.streaming = false
    this.failFatal(errorText(e))
    return false

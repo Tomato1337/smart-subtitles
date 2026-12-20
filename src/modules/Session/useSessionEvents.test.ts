@@ -30,6 +30,8 @@ const sessionOne: SessionState = {
   playlistIndex: null,
   llmEnabled: true,
   torrent: false,
+  videoBackend: 'mse',
+  videoHdr: false,
 }
 
 const sessionTwo: SessionState = { ...sessionOne, sessionId: 's2', mediaId: 'm2', title: 'New Film' }

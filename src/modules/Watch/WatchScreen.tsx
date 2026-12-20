@@ -171,13 +171,22 @@ function WatchLayout({ session, onBack }: { session: SessionState; onBack: () =>
  }, [p])
  const agent = useAgentActions(session.mediaId, locate)
  const chatOpen = useAgentStore((s) => s.open)
- // The page behind the player is black too: whatever shows through a rounded or composited edge
- // (the video card's corners) must not be the light-theme surface.
+ // The page behind the player is black in MSE mode, or transparent in native Wayland subsurface
+ // mode so the video subsurface below the WebView shows through cleanly.
  useEffect(() => {
-  const prev = document.body.style.background
-  document.body.style.background = '#000'
-  return () => { document.body.style.background = prev }
- }, [])
+  const prevBody = document.body.style.background
+  const prevHtml = document.documentElement.style.background
+  if (p.nativeVideo) {
+   document.body.style.background = 'transparent'
+   document.documentElement.style.background = 'transparent'
+  } else {
+   document.body.style.background = '#000'
+  }
+  return () => {
+   document.body.style.background = prevBody
+   document.documentElement.style.background = prevHtml
+  }
+ }, [p.nativeVideo])
  const hotkey = useHotkeysStore((s) => s.bindings)
  // The actions only: the popover target changes on every hover, which must not re-render this screen.
  const explain = useExplainStore(useShallow((s) => ({ pinOpen: s.pinOpen, hoverOpen: s.hoverOpen, hoverLeave: s.hoverLeave })))
@@ -337,9 +346,7 @@ function WatchLayout({ session, onBack }: { session: SessionState; onBack: () =>
   const timer = setInterval(() => {
    const st = usePlaybackStore.getState()
    if (st.lastSeekAt !== seekAt) { endReplay(); return }
-   const v = p.videoRef.current
-   if (!v) { endReplay(); return }
-   const action = replayStep(win, v.currentTime, st.buffering || v.seeking, Date.now())
+   const action = replayStep(win, p.now(), st.buffering || p.isSeeking(), Date.now())
    if (action === 'pause') { endReplay(); p.pause() }
    else if (action === 'cancel') endReplay()
   }, 25)
@@ -373,7 +380,7 @@ function WatchLayout({ session, onBack }: { session: SessionState; onBack: () =>
   const timer = setInterval(() => {
    const st = usePlaybackStore.getState()
    if (st.lastSeekAt !== seekAt) { endSlow(true); return }
-   const action = slowStep(win, p.now(), st.rate, st.buffering || !!p.videoRef.current?.seeking, Date.now())
+   const action = slowStep(win, p.now(), st.rate, st.buffering || p.isSeeking(), Date.now())
    if (action === 'pause') { endSlow(true); p.pause() }
    else if (action !== 'keep') endSlow(action === 'restore')
   }, 25)
@@ -486,7 +493,7 @@ function WatchLayout({ session, onBack }: { session: SessionState; onBack: () =>
  const chat = usePresence(chatOpen, chatRef)
  return (
   <div
-   className="relative grid size-full overflow-hidden bg-black"
+   className={`relative grid size-full overflow-hidden ${p.nativeVideo ? 'bg-transparent' : 'bg-black'}`}
    style={{
     gridTemplateColumns: narrow
      ? 'minmax(0,1fr)'
@@ -494,23 +501,25 @@ function WatchLayout({ session, onBack }: { session: SessionState; onBack: () =>
    }}
   >
    {sidebar.mounted && (
-    <SidebarDock
-     ref={sidebarRef}
-     className={narrow ? 'absolute inset-y-0 left-0 z-30 w-[min(360px,calc(100vw-32px))] shadow-2xl' : undefined}
-     mediaId={session.mediaId}
-     onReplay={replay}
-     onSlowReplay={slowReplay}
-     onCard={cardForCue}
-     onExplain={explainCue}
-     renderEn={sidebarEn}
-     chromeVisible={visible}
-     idleOpacity={idleOpacity}
-     modalOpen={modalOpen}
-    />
+    <div className={narrow ? 'contents' : 'h-full min-h-0 bg-black'}>
+     <SidebarDock
+      ref={sidebarRef}
+      className={narrow ? 'absolute inset-y-0 left-0 z-30 w-[min(360px,calc(100vw-32px))] shadow-2xl' : undefined}
+      mediaId={session.mediaId}
+      onReplay={replay}
+      onSlowReplay={slowReplay}
+      onCard={cardForCue}
+      onExplain={explainCue}
+      renderEn={sidebarEn}
+      chromeVisible={visible}
+      idleOpacity={idleOpacity}
+      modalOpen={modalOpen}
+     />
+    </div>
    )}
    {/* Flush against the dialog list (no gutter, square corners on that side); rounded only on the side
        of the agent panel. Alone it fills the window edge to edge, so fullscreen has no corner cut-outs. */}
-   <div className={`relative min-w-0 overflow-hidden bg-black ${!narrow && chat.mounted ? 'rounded-r-[var(--md-sys-shape-corner-extra-large)]' : ''}`} style={{ cursor: visible ? 'default' : 'none' }}>
+   <div className={`relative min-w-0 overflow-hidden ${p.nativeVideo ? 'bg-transparent' : 'bg-black'} ${!narrow && chat.mounted && !p.nativeVideo ? 'rounded-r-[var(--md-sys-shape-corner-extra-large)]' : ''}`} style={{ cursor: visible ? 'default' : 'none' }}>
     <PatternExposure mediaId={session.mediaId} />
     <VideoSurface />
     <SubsStatusBanner mediaId={session.mediaId} llmEnabled={session.llmEnabled} onChoose={() => setSubsOpen(true)} />
@@ -583,18 +592,20 @@ function WatchLayout({ session, onBack }: { session: SessionState; onBack: () =>
      />
     </div>
    </div>
-   <AgentPanel
-    ref={chatRef}
-    mounted={chat.mounted}
-    className={narrow ? 'absolute inset-y-0 right-0 z-30 w-[min(400px,calc(100vw-32px))] shadow-2xl' : undefined}
-    mediaId={session.mediaId}
-    locate={locate}
-    here={<AgentHere />}
-    cueTime={(i) => { const c = cueByIdx(i); return c ? formatTime(c.start + useSubsStore.getState().offset) : null }}
-    cueText={(i) => cueByIdx(i)?.text ?? ''}
-    onSeekCue={seekCue}
-    onSeekTime={(t) => p.seek(t)}
-   />
+   <div className={!narrow && chat.mounted ? 'h-full min-h-0 bg-black' : 'contents'}>
+    <AgentPanel
+     ref={chatRef}
+     mounted={chat.mounted}
+     className={narrow ? 'absolute inset-y-0 right-0 z-30 w-[min(400px,calc(100vw-32px))] shadow-2xl' : undefined}
+     mediaId={session.mediaId}
+     locate={locate}
+     here={<AgentHere />}
+     cueTime={(i) => { const c = cueByIdx(i); return c ? formatTime(c.start + useSubsStore.getState().offset) : null }}
+     cueText={(i) => cueByIdx(i)?.text ?? ''}
+     onSeekCue={seekCue}
+     onSeekTime={(t) => p.seek(t)}
+    />
+   </div>
    <ExplainPopover mediaId={session.mediaId} onCard={cardFor} onAsk={askSpan} />
    <PatternCard
     mediaId={session.mediaId}

@@ -214,4 +214,40 @@ describe('MseStream recovery', () => {
     expect(error).not.toHaveBeenCalled()
     expect(stream.isFatal()).toBe(false)
   })
+
+  test('falls back to forceTranscode when addSourceBuffer rejects an HEVC init segment', async () => {
+    const hevcInit = new Uint8Array([
+      0x68, 0x76, 0x63, 0x31, 0, 0, 0, 32,
+      0x68, 0x76, 0x63, 0x43, 1, 0x22, 0x20, 0, 0, 0, 0xb0, 0, 0, 0, 0, 0, 0x96,
+    ])
+    let attempt = 0
+    vi.stubGlobal('MediaSource', class extends Source {
+      constructor() { super(); sources.push(this); queueMicrotask(() => this.dispatchEvent(new Event('sourceopen'))) }
+      override addSourceBuffer(mime?: string) {
+        if (mime?.includes('hvc1')) throw new DOMException('Unsupported HEVC', 'NotSupportedError')
+        return super.addSourceBuffer()
+      }
+    })
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options?: RequestInit) => {
+      if (options?.method === 'POST') return new Response(null, { status: 204 })
+      const chunk = attempt++ === 0 ? hevcInit : init
+      const body = new ReadableStream<Uint8Array>({ start(c) { readers.push(c); c.enqueue(chunk) } })
+      const res = new Response(body)
+      Object.defineProperty(res, 'url', { value: url })
+      return res
+    }))
+    const video = new Video()
+    const open = vi.fn(async (t: number, opts?: { forceTranscode?: boolean }) =>
+      `http://localhost/media/movie/stream?start=${t}&tc=${opts?.forceTranscode ? 1 : 0}`)
+    const error = vi.fn()
+    const stream = new MseStream(video as unknown as HTMLVideoElement, 6000, open, error)
+    streams.push(stream)
+    stream.seek(60, true)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(open.mock.calls[0]?.[1]).toBeUndefined()
+    expect(open.mock.calls[1]?.[1]).toEqual({ forceTranscode: true })
+    expect(error).not.toHaveBeenCalled()
+    expect(stream.isFatal()).toBe(false)
+  })
 })

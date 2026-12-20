@@ -1,6 +1,6 @@
 use crate::{
     db::now,
-    media::{probe::{self, Probe}, stream::{video_mode, VideoMode}},
+    media::{probe::{self, Probe}, stream::{video_mode, StreamCaps, VideoMode}},
     state::AppState,
     types::*,
 };
@@ -43,8 +43,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn mode(&self, vaapi_ok: bool) -> Option<VideoMode> {
-        self.probe.get().map(|p| video_mode(p, vaapi_ok))
+    pub fn mode(&self, caps: StreamCaps) -> Option<VideoMode> {
+        self.probe.get().map(|p| video_mode(p, caps))
     }
     pub async fn kill_ffmpeg(&self) {
         if let Some((_, mut c)) = self.ffmpeg.lock().await.take() {
@@ -210,6 +210,11 @@ pub fn state_of(
         playlist_index: s.req.playlist.iter().position(|i| &i.url == url),
         llm_enabled: st.cfg().llm_enabled(),
         torrent: crate::subs::torrserver::target(&s.src).is_some(),
+        video_backend: crate::media::mpv_player::select_video_backend(
+            st.mpv_ok.load(std::sync::atomic::Ordering::Relaxed),
+            p,
+        ),
+        video_hdr: p.video.hdr,
     }
 }
 
@@ -252,6 +257,7 @@ pub async fn open_with_options(
         return Err(bad("title не может быть пустым"));
     }
     let _open_guard = st.session_open_lock.lock().await;
+    st.native_player.close(&st.app, &st.hdr_display);
     st.sessions.close().await;
 
     let media_id = media_id_for(&req.url, file_size);
@@ -902,6 +908,7 @@ mod tests {
         )
         .unwrap();
 
+        // Reopening with an empty playlist/episodes/poster must NOT erase persisted values.
         let bare_req = SessionRequest {
             url: playlist[0].url.clone(),
             title: "Во все тяжкие".into(),
@@ -916,6 +923,7 @@ mod tests {
         };
         persist_media_row(&conn, &ep1_id, "lampa", &bare_req, "Во все тяжкие", None, Some(1), Some(1), None).unwrap();
 
+        // Reopen episode 1 from DB: full playlist, episodes, poster, and matched item subtitles return.
         let (reopened1, size1) = load_reopen_request(&conn, &ep1_id).unwrap();
         assert_eq!(size1, None);
         assert_eq!(reopened1.playlist.len(), 2);
@@ -930,6 +938,7 @@ mod tests {
             Some("https://image.tmdb.org/t/p/w500/poster.jpg")
         );
 
+        // Switching to episode 2 via playlist carries the playlist, episodes, and poster to episode 2's row.
         let item2 = reopened1.playlist[1].clone();
         let ep2_req = SessionRequest {
             url: item2.url,

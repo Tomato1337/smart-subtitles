@@ -9,7 +9,11 @@ pub struct VideoInfo {
     pub codec: String,
     pub pix_fmt: String,
     pub width: u32,
+    pub color_transfer: String,
     pub hdr: bool,
+    /// True for Dolby Vision streams without an HDR10/HLG/SDR backward-compatible base layer
+    /// (e.g. Profile 5 IPTPQc2), which must be tone-mapped rather than direct-copied.
+    pub dv_no_base: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +26,13 @@ pub struct Probe {
 #[derive(Deserialize, Default)]
 struct RawTags { language: Option<String>, title: Option<String> }
 
+#[derive(Deserialize, Default)]
+struct RawSideData {
+    side_data_type: Option<String>,
+    dv_profile: Option<u8>,
+    dv_bl_signal_compatibility_id: Option<u8>,
+}
+
 #[derive(Deserialize)]
 struct RawStream {
     index: u32,
@@ -31,6 +42,8 @@ struct RawStream {
     width: Option<u32>,
     color_transfer: Option<String>,
     channels: Option<u32>,
+    #[serde(default)]
+    side_data_list: Vec<RawSideData>,
     #[serde(default)]
     tags: RawTags,
 }
@@ -56,12 +69,24 @@ pub fn parse_probe(json: &[u8]) -> anyhow::Result<Probe> {
         match s.codec_type.as_deref() {
             Some("video") if video.is_none() && s.width.is_some() => {
                 let ct = s.color_transfer.as_deref().unwrap_or("");
+                let dv_no_base = s.side_data_list.iter().any(|sd| {
+                    let is_dovi = sd
+                        .side_data_type
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("dovi"))
+                        || sd.dv_profile.is_some();
+                    is_dovi
+                        && (sd.dv_profile == Some(5)
+                            || sd.dv_bl_signal_compatibility_id == Some(0))
+                });
                 video = Some(VideoInfo {
                     index: s.index,
                     codec,
                     pix_fmt: s.pix_fmt.unwrap_or_default(),
                     width: s.width.unwrap_or(0),
-                    hdr: ct == "smpte2084" || ct == "arib-std-b67",
+                    color_transfer: ct.to_string(),
+                    hdr: ct == "smpte2084" || ct == "arib-std-b67" || dv_no_base,
+                    dv_no_base,
                 });
             }
             Some("audio") => audio.push(AudioTrack {
@@ -129,6 +154,23 @@ mod tests {
         assert_eq!(p.duration, 3600.5);
         assert_eq!(p.audio.len(), 2);
         assert_eq!(default_audio(&p.audio), Some(2));
+        assert!(!p.video.dv_no_base);
+    }
+    #[test]
+    fn distinguishes_dovi_profile8_from_profile5() {
+        let p8 = parse_probe(br#"{"streams":[
+          {"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p10le","width":3832,"color_transfer":"smpte2084",
+           "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":8,"dv_bl_signal_compatibility_id":1}]}
+        ],"format":{"duration":"100"}}"#).unwrap();
+        assert!(p8.video.hdr);
+        assert!(!p8.video.dv_no_base);
+
+        let p5 = parse_probe(br#"{"streams":[
+          {"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p10le","width":3840,
+           "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":5,"dv_bl_signal_compatibility_id":0}]}
+        ],"format":{"duration":"100"}}"#).unwrap();
+        assert!(p5.video.hdr);
+        assert!(p5.video.dv_no_base);
     }
     #[test]
     fn no_video_is_error() {

@@ -1,6 +1,9 @@
 pub mod clip;
+pub mod hdr_display;
+pub mod mpv_player;
 pub mod probe;
 pub mod stream;
+pub mod wayland_hdr;
 
 pub fn is_http(src: &str) -> bool {
     let lower = src.trim_start().to_ascii_lowercase();

@@ -86,6 +86,10 @@ pub struct SessionState {
     pub llm_enabled: bool,
     /// The source is a TorrServer stream: the player can show its peers, speed and buffer signal.
     pub torrent: bool,
+    /// Chosen video engine for this session (`mpv` on Wayland with `libmpv.so.2`, else `mse`).
+    pub video_backend: crate::media::mpv_player::VideoBackend,
+    /// True when the probed source video uses HDR transfer (PQ/HLG/Dolby Vision).
+    pub video_hdr: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

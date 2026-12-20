@@ -249,7 +249,14 @@ async fn post_session(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
 }
 
 #[derive(Deserialize)]
-struct StreamQuery { start: f64, audio: u32, gen: Option<u64>, t: Option<String> }
+struct StreamQuery {
+    start: f64,
+    audio: u32,
+    gen: Option<u64>,
+    t: Option<String>,
+    hevc: Option<u8>,
+    hevc10: Option<u8>,
+}
 
 #[derive(Deserialize)]
 struct FlowQuery { gen: Option<u64>, t: Option<String> }
@@ -298,7 +305,8 @@ async fn stream(State(st): State<Arc<AppState>>, Path(sid): Path<String>, Query(
     }
 
     let gen = q.gen.unwrap_or_else(|| s.gen.fetch_add(1, Ordering::Relaxed) + 1);
-    let mode = s.mode(st.vaapi_ok.load(Ordering::Relaxed)).unwrap();
+    let caps = st.stream_caps(q.hevc.unwrap_or(0) != 0, q.hevc10.unwrap_or(0) != 0);
+    let mode = s.mode(caps).unwrap();
     let args = stream_args(&s.src, q.start, q.audio, probe, mode, &st.cfg().ffmpeg.vaapi_device);
     logs::log("ffmpeg", &format!("[{sid}] ffmpeg {}", args.join(" ")));
 

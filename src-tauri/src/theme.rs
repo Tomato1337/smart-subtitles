@@ -63,9 +63,28 @@ pub fn load_from(dir: &Path) -> Option<InirTheme> {
 pub fn load() -> Option<InirTheme> { load_from(&inir_dir()) }
 
 fn apply_window_bg(app: &AppHandle, t: &InirTheme) {
+    if let Some(st) = app.try_state::<std::sync::Arc<crate::state::AppState>>() {
+        if st.native_player.is_active() {
+            return;
+        }
+    }
     let Some(c) = t.colors.get("surface").and_then(|s| s.parse::<tauri::window::Color>().ok()) else { return };
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.set_background_color(Some(c));
+    }
+}
+
+/// Switches the main WebView between transparent (so the Wayland video subsurface underneath
+/// shows through) and the opaque theme surface color (for Home / Settings / MSE screens).
+pub fn set_native_video_transparent(app: &AppHandle, transparent: bool) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    if transparent {
+        let _ = w.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+    } else {
+        let bg = load()
+            .and_then(|t| t.colors.get("surface").and_then(|s| s.parse::<tauri::window::Color>().ok()))
+            .unwrap_or(tauri::window::Color(0x15, 0x15, 0x1a, 255));
+        let _ = w.set_background_color(Some(bg));
     }
 }
 

@@ -1,0 +1,18 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "width": 1600,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 620,
+        "title": "Smart Subtitles",
+        "resizable": true,
+        "fullscreen": false,
+        "transparent": true,
+        "backgroundColor": "#15151a"
+      }
+    ]
+  }
+}

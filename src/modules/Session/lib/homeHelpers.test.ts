@@ -132,7 +132,7 @@ it('prioritizes home attention banners and settings indicator levels', () => {
   const depsOk: DepsStatus = { deps: [], notice: null }
   const ankiQueued: AnkiConnectionStatus = { ok: false, checkedAt: 1, error: 'refused', indexCount: 0, indexUpdatedAt: null, queuedCards: 3 }
   const ankiOk: AnkiConnectionStatus = { ok: true, checkedAt: 1, error: null, indexCount: 10, indexUpdatedAt: 1, queuedCards: 0 }
-  const sysInfo: SystemInfo = { version: '0.3.2', configDir: '~/.config/smart-subtitle', logsDir: '~/.config/smart-subtitle/logs', vaapiOk: true, listenPort: 47800, lampaLastSeen: {} }
+  const sysInfo: SystemInfo = { version: '0.3.2', configDir: '~/.config/smart-subtitle', logsDir: '~/.config/smart-subtitle/logs', vaapiOk: true, mpvOk: false, listenPort: 47800, lampaLastSeen: {} }
 
   expect(pickHomeAttention({ deps: depsMissing, setup: makeSetup(), anki: ankiQueued, systemInfo: sysInfo, hasRecent: true, lampaDismissed: false })?.id).toBe('deps')
   expect(pickHomeAttention({ deps: depsOk, setup: makeSetup({ llm: false }), anki: ankiQueued, systemInfo: sysInfo, hasRecent: true, lampaDismissed: false })?.id).toBe('llm')

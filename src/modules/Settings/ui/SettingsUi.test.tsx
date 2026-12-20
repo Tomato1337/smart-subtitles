@@ -130,6 +130,7 @@ describe('Settings UI regression tests', () => {
       configDir: '~/.config/smart-subtitle',
       logsDir: '~/.config/smart-subtitle/logs',
       vaapiOk: true,
+      mpvOk: false,
       listenPort: 47800,
       lampaLastSeen: {},
     }
@@ -213,6 +214,7 @@ describe('Settings UI regression tests', () => {
       configDir: '~/.config/smart-subtitle',
       logsDir: '~/.config/smart-subtitle/logs',
       vaapiOk: true,
+      mpvOk: false,
       listenPort: 47800,
       lampaLastSeen: {},
     }

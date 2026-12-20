@@ -81,6 +81,7 @@ pub struct SystemInfo {
     pub config_dir: String,
     pub logs_dir: String,
     pub vaapi_ok: bool,
+    pub mpv_ok: bool,
     pub listen_port: u16,
     pub lampa_last_seen: std::collections::HashMap<String, i64>,
 }
@@ -94,6 +95,7 @@ pub fn system_info(st: St<'_>) -> SystemInfo {
         config_dir: crate::setup::tilde(&cfg_dir),
         logs_dir: crate::setup::tilde(&logs_dir),
         vaapi_ok: st.vaapi_ok.load(Ordering::Relaxed),
+        mpv_ok: st.mpv_ok.load(Ordering::Relaxed),
         listen_port: st.listen_port,
         lampa_last_seen: st.lampa_last_seen.lock().unwrap().clone(),
     }
@@ -239,8 +241,46 @@ pub async fn session_current(st: St<'_>) -> Res<Option<SessionState>> {
 #[tauri::command]
 pub async fn session_close(st: St<'_>) -> Res<()> {
     let _open_guard = st.session_open_lock.lock().await;
+    st.native_player.close(&st.app, &st.hdr_display);
     st.sessions.close().await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn player_open(
+    st: St<'_>,
+    session_id: String,
+    at: f64,
+    audio_index: u32,
+    rect: crate::media::mpv_player::PlayerRect,
+) -> Res<()> {
+    let s = st.sessions.get(&session_id).ok_or("сессия закрыта")?;
+    let probe = s.probe.get().ok_or("поток ещё не проанализирован")?.clone();
+    s.kill_ffmpeg().await;
+    if let Some(w) = tauri::Manager::get_webview_window(&st.app, "main") {
+        if let Ok(focused) = w.is_focused() {
+            st.hdr_display.set_focused(focused);
+        }
+    }
+    st.native_player
+        .open(&st.app, &st.hdr_display, session_id, s.src.clone(), at, audio_index, probe, rect)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn player_set_rect(st: St<'_>, rect: crate::media::mpv_player::PlayerRect) {
+    st.native_player.set_rect(&st.app, rect);
+}
+
+#[tauri::command]
+pub fn player_command(st: St<'_>, action: crate::media::mpv_player::PlayerAction) {
+    st.native_player.command(action);
+}
+
+#[tauri::command]
+pub fn player_close(st: St<'_>) {
+    st.native_player.close(&st.app, &st.hdr_display);
 }
 
 #[tauri::command]
@@ -269,24 +309,38 @@ pub async fn session_open_playlist_item(st: St<'_>, index: usize) -> Res<String>
 }
 
 #[tauri::command]
-pub async fn media_open_stream(st: St<'_>, session_id: String, at: f64, audio_index: u32) -> Res<OpenStream> {
+pub async fn media_open_stream(
+    st: St<'_>,
+    session_id: String,
+    at: f64,
+    audio_index: u32,
+    hevc: Option<bool>,
+    hevc10: Option<bool>,
+) -> Res<OpenStream> {
     if !at.is_finite() {
         return Err("некорректная позиция".into());
     }
     let s = st.sessions.get(&session_id).ok_or("сессия закрыта")?;
-    s.mode(st.vaapi_ok.load(Ordering::Relaxed)).ok_or("ffprobe ещё не завершён")?;
+    let hevc_ok = hevc.unwrap_or(false);
+    let hevc10_ok = hevc10.unwrap_or(false);
+    s.mode(st.stream_caps(hevc_ok, hevc10_ok)).ok_or("ffprobe ещё не завершён")?;
     let gen = s.gen.fetch_add(1, Ordering::Relaxed) + 1;
-    Ok(OpenStream {
-        url: format!(
-            "http://127.0.0.1:{}/media/{}/stream?start={}&audio={}&gen={}&t={}",
-            st.listen_port,
-            s.id,
-            at.max(0.0),
-            audio_index,
-            gen,
-            crate::server::media_token(),
-        ),
-    })
+    let mut url = format!(
+        "http://127.0.0.1:{}/media/{}/stream?start={}&audio={}&gen={}&t={}",
+        st.listen_port,
+        s.id,
+        at.max(0.0),
+        audio_index,
+        gen,
+        crate::server::media_token(),
+    );
+    if hevc_ok {
+        url.push_str("&hevc=1");
+    }
+    if hevc10_ok {
+        url.push_str("&hevc10=1");
+    }
+    Ok(OpenStream { url })
 }
 
 /// Peers, speed and buffer health of a TorrServer stream; `None` for other sources and while the

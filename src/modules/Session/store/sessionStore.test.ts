@@ -30,6 +30,8 @@ const sampleSession: SessionState = {
   playlistIndex: null,
   llmEnabled: true,
   torrent: true,
+  videoBackend: 'mse',
+  videoHdr: false,
 }
 
 beforeEach(() => {

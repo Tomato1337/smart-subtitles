@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { codecFromInit, evictions, rangeAt, takeAppend } from './mseBuffer'
+import { codecFromInit, evictions, isHevcCodec, rangeAt, takeAppend } from './mseBuffer'
 
 describe('codecFromInit', () => {
   const init = new Uint8Array([0, 0, 0, 0x10, 0x61, 0x76, 0x63, 0x43, 1, 0x64, 0x00, 0x28])
@@ -8,6 +8,24 @@ describe('codecFromInit', () => {
   })
   test('waits for the level byte', () => {
     expect(codecFromInit(init.slice(0, 10))).toBeNull()
+  })
+  test('reads HEVC Main 10 HDR profile, compatibility, tier, level and constraints after hvcC', () => {
+    // Real hvc1 + hvcC header for HEVC Main 10 High Tier Level 5.0 (4K HDR10 / DV 8.1)
+    const hevcInit = new Uint8Array([
+      0x68, 0x76, 0x63, 0x31, // 'hvc1'
+      0x00, 0x00, 0x00, 0x20,
+      0x68, 0x76, 0x63, 0x43, // 'hvcC'
+      0x01,                   // configurationVersion
+      0x22,                   // space=0, tier=1 (H), profile_idc=2 (Main 10)
+      0x20, 0x00, 0x00, 0x00, // profile_compatibility_flags -> bit-reversed 0x4
+      0xb0, 0x00, 0x00, 0x00, 0x00, 0x00, // constraint_indicator_flags -> .B0
+      0x96,                   // level_idc=150 (Level 5.0)
+    ])
+    const codec = codecFromInit(hevcInit)
+    expect(codec).toBe('video/mp4; codecs="hvc1.2.4.H150.B0,mp4a.40.2"')
+    expect(isHevcCodec(codec!)).toBe(true)
+    expect(isHevcCodec('video/mp4; codecs="avc1.640028,mp4a.40.2"')).toBe(false)
+    expect(codecFromInit(hevcInit.slice(0, 20))).toBeNull()
   })
 })
 

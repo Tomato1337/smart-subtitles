@@ -543,9 +543,11 @@ pub(crate) async fn apply_locked(st: &Arc<AppState>, mut cfg: Config, by: By, cl
         crate::updater::sync_skipped(st, &st.cfg().updates.skipped_version);
     }
     if vaapi_changed {
-        let ok = crate::vaapi_selftest(&st.cfg().ffmpeg.vaapi_device).await;
+        let dev = st.cfg().ffmpeg.vaapi_device.clone();
+        let (ok, tm_ok) = tokio::join!(crate::vaapi_selftest(&dev), crate::vaapi_tonemap_selftest(&dev));
         st.vaapi_ok.store(ok, Ordering::Relaxed);
-        crate::logs::log("app", &format!("vaapi_ok={ok}"));
+        st.vaapi_tonemap_ok.store(ok && tm_ok, Ordering::Relaxed);
+        crate::logs::log("app", &format!("vaapi_ok={ok} vaapi_tonemap_ok={}", ok && tm_ok));
     }
     if anki_changed {
         let s = st.clone();

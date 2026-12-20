@@ -10,6 +10,39 @@ export type CueAnnotation = { idx: number; ru: string; chunks: Chunk[]; patterns
 
 export type AudioTrack = { index: number; codec: string; lang: string | null; title: string | null; channels: number }
 
+export type VideoBackend = 'mpv' | 'mse'
+export type HdrMode = 'sdr' | 'pq' | 'hlg'
+
+export type PlayerRect = {
+ x: number
+ y: number
+ width: number
+ height: number
+ visible: boolean
+}
+
+export type PlayerAction =
+ | { kind: 'play' }
+ | { kind: 'pause' }
+ | { kind: 'seek'; at: number }
+ | { kind: 'setRate'; rate: number }
+ | { kind: 'setVolume'; volume: number }
+ | { kind: 'setMute'; muted: boolean }
+ | { kind: 'setAudio'; index: number }
+
+export type NativePlayerState = {
+ sessionId: string
+ absTime: number
+ bufferedEnd: number
+ playing: boolean
+ buffering: boolean
+ seeking: boolean
+ rate: number
+ volume: number
+ muted: boolean
+ hdrMode: HdrMode
+}
+
 export type SessionState = {
  sessionId: string
  mediaId: string
@@ -30,6 +63,10 @@ export type SessionState = {
  llmEnabled: boolean
  /** The source is a TorrServer stream: the player can show its peers, speed and buffer signal. */
  torrent: boolean
+ /** Chosen video engine for this session (`mpv` on Linux Wayland with `libmpv.so.2`, else `mse`). */
+ videoBackend: VideoBackend
+ /** True when the probed source video uses HDR transfer (PQ/HLG/Dolby Vision). */
+ videoHdr: boolean
 }
 
 /** Live TorrServer state of a stream (`media_torrent_health`). */
@@ -513,6 +550,7 @@ export type SystemInfo = {
  configDir: string
  logsDir: string
  vaapiOk: boolean
+ mpvOk: boolean
  listenPort: number
  lampaLastSeen: Record<string, number>
 }

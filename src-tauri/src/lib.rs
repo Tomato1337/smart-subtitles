@@ -40,6 +40,39 @@ pub(crate) async fn vaapi_selftest(dev: &str) -> bool {
     matches!(out, Ok(o) if o.status.success())
 }
 
+/// Checks whether the VAAPI driver supports `tonemap_vaapi` (e.g. Intel/AMD VPP; Apple Silicon
+/// `libva-v4l2request` supports encode/decode but returns ENOTSUP for HDR tone-mapping).
+pub(crate) async fn vaapi_tonemap_selftest(dev: &str) -> bool {
+    if !cfg!(target_os = "linux") || dev.is_empty() || setup::validate_vaapi_device(dev).is_err() {
+        return false;
+    }
+    let out = proc::command("ffmpeg")
+        .args([
+            "-hide_banner", "-v", "error",
+            "-init_hw_device", &format!("vaapi=va:{dev}"),
+            "-f", "lavfi", "-i", "testsrc2=s=320x240:d=0.1",
+            "-vf", "format=p010le,hwupload,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709",
+            "-c:v", "h264_vaapi", "-f", "null", "-",
+        ])
+        .output()
+        .await;
+    matches!(out, Ok(o) if o.status.success())
+}
+
+/// Checks whether FFmpeg's Vulkan `libplacebo` filter can run HDR→SDR tone-mapping.
+pub(crate) async fn libplacebo_selftest() -> bool {
+    let out = proc::command("ffmpeg")
+        .args([
+            "-hide_banner", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:d=0.1",
+            "-vf", "format=p010le,libplacebo=w=64:h=64:tonemapping=auto:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=nv12",
+            "-f", "null", "-",
+        ])
+        .output()
+        .await;
+    matches!(out, Ok(o) if o.status.success())
+}
+
 fn same_host_http_client() -> anyhow::Result<reqwest::Client> {
     let policy = reqwest::redirect::Policy::custom(|a| {
         let same = a.previous().last().is_some_and(|p| {
@@ -115,6 +148,13 @@ pub fn run() {
             let agent_token = config::load_or_create_agent_token()?;
             let port = cfg.server.port;
             let conn = db::open(&config::config_dir().join("data.db"))?;
+            let mpv_ok = media::mpv_player::probe_available();
+            let hdr_display = Arc::new(media::hdr_display::HdrDisplayBridge::default());
+            if let Some(w) = app.get_webview_window("main") {
+                if let Ok(focused) = w.is_focused() {
+                    hdr_display.set_focused(focused);
+                }
+            }
             let st = Arc::new(AppState {
                 config: std::sync::RwLock::new(Arc::new(cfg)),
                 config_lock: Default::default(),
@@ -124,6 +164,11 @@ pub fn run() {
                 sessions: Default::default(),
                 session_open_lock: Default::default(),
                 vaapi_ok: AtomicBool::new(false),
+                vaapi_tonemap_ok: AtomicBool::new(false),
+                libplacebo_ok: AtomicBool::new(false),
+                mpv_ok: AtomicBool::new(mpv_ok),
+                native_player: Default::default(),
+                hdr_display,
                 http: same_host_http_client()?,
                 untrusted_http: untrusted_http_client()?,
                 llm_http: llm::client::http_client()?,
@@ -168,9 +213,17 @@ pub fn run() {
             });
             let s3 = st.clone();
             tauri::async_runtime::spawn(async move {
-                let ok = vaapi_selftest(&s3.cfg().ffmpeg.vaapi_device).await;
+                let dev = s3.cfg().ffmpeg.vaapi_device.clone();
+                let (ok, tm_ok, pl_ok) = tokio::join!(
+                    vaapi_selftest(&dev),
+                    vaapi_tonemap_selftest(&dev),
+                    libplacebo_selftest(),
+                );
                 s3.vaapi_ok.store(ok, Ordering::Relaxed);
-                logs::log("app", &format!("vaapi_ok={ok}"));
+                s3.vaapi_tonemap_ok.store(ok && tm_ok, Ordering::Relaxed);
+                s3.libplacebo_ok.store(pl_ok, Ordering::Relaxed);
+                let mpv_ok = s3.mpv_ok.load(Ordering::Relaxed);
+                logs::log("app", &format!("vaapi_ok={ok} vaapi_tonemap_ok={} libplacebo_ok={pl_ok} mpv_ok={mpv_ok}", ok && tm_ok));
             });
 
             let s4 = st.clone();
@@ -208,11 +261,24 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::Focused(focused) = event {
+                    if let Some(st) = window.app_handle().try_state::<Arc<AppState>>() {
+                        st.hdr_display.set_focused(*focused);
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::session_current,
             commands::session_close,
             commands::session_open_file,
             commands::session_open_playlist_item,
+            commands::player_open,
+            commands::player_set_rect,
+            commands::player_command,
+            commands::player_close,
             commands::media_open_stream,
             commands::media_torrent_health,
             commands::media_save_position,
@@ -306,6 +372,8 @@ pub fn run() {
     app.run(|handle, ev| {
         if let RunEvent::Exit = ev {
             if let Some(st) = handle.try_state::<Arc<AppState>>() {
+                st.native_player.close(handle, &st.hdr_display);
+                st.hdr_display.shutdown();
                 st.card_jobs.shutdown();
                 tauri::async_runtime::block_on(st.sessions.close());
             }

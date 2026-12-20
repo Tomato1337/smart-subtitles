@@ -17,6 +17,14 @@ pub struct AppState {
     /// Serializes `session::open_with_options` and `session_close` so sessions cannot orphan each other.
     pub session_open_lock: tokio::sync::Mutex<()>,
     pub vaapi_ok: AtomicBool,
+    pub vaapi_tonemap_ok: AtomicBool,
+    pub libplacebo_ok: AtomicBool,
+    /// True on Linux Wayland when `libmpv.so.2` can be dynamically loaded for native HDR/SDR playback.
+    pub mpv_ok: AtomicBool,
+    /// Embedded native `libmpv` video subsurface runtime (Linux Wayland).
+    pub native_player: crate::media::mpv_player::NativePlayerManager,
+    /// Dynamic display HDR/SDR mode bridge (mirrors `hypr-dynamic-hdr.lua`).
+    pub hdr_display: Arc<crate::media::hdr_display::HdrDisplayBridge>,
     /// Same-host redirects only, so credentials (TorrServer/Anki/etc.) never leak cross-host.
     pub http: reqwest::Client,
     /// Untrusted remote fetches (posters, third-party URLs): redirects are disabled.
@@ -46,6 +54,17 @@ impl AppState {
     /// Snapshot of the current config. Hold it for one operation; later reads may see a newer one.
     pub fn cfg(&self) -> Arc<Config> {
         self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn stream_caps(&self, hevc8_ok: bool, hevc10_ok: bool) -> crate::media::stream::StreamCaps {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::media::stream::StreamCaps {
+            vaapi_ok: self.vaapi_ok.load(Relaxed),
+            vaapi_tonemap_ok: self.vaapi_tonemap_ok.load(Relaxed),
+            libplacebo_ok: self.libplacebo_ok.load(Relaxed),
+            hevc8_ok,
+            hevc10_ok,
+        }
     }
 
     /// Runs a closure against the SQLite connection on a blocking thread.

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
- AnkiCard, AnkiConnectionStatus, AnnotCost, AnnotEstimate, AnnotModel, AnnotStatus, AppConfig, AppNotification, CardJob, CardJobEditor, CardJobPage, CardPreview, CardsResult, Catalog, ChatMessage, ChatUsage, DepsStatus, EmbeddedState, Explanation, GeneratedImage, ImageRouteView, IndexModel, InirTheme, JobCursor, JobGrace, KnownWord, KnownWordResult, LlmPing, LlmProvider, ModelInfo, MonthlyUsage, NoteTypeView, NotifyLevel, OpenStream, PatternFilmExample, PatternOccurrence, PatternStat, SessionLoading, SessionState, SetupStatus, StatsOverview, StatsPeriod, SubCandidate, SubsCandidates, SubsList, SystemInfo, TorrentHealth, UpdateState, VocabInfo, WordDraft,
+ AnkiCard, AnkiConnectionStatus, AnnotCost, AnnotEstimate, AnnotModel, AnnotStatus, AppConfig, AppNotification, CardJob, CardJobEditor, CardJobPage, CardPreview, CardsResult, Catalog, ChatMessage, ChatUsage, DepsStatus, EmbeddedState, Explanation, GeneratedImage, ImageRouteView, IndexModel, InirTheme, JobCursor, JobGrace, KnownWord, KnownWordResult, LlmPing, LlmProvider, ModelInfo, MonthlyUsage, NativePlayerState, NoteTypeView, NotifyLevel, OpenStream, PatternFilmExample, PatternOccurrence, PatternStat, PlayerAction, PlayerRect, SessionLoading, SessionState, SetupStatus, StatsOverview, StatsPeriod, SubCandidate, SubsCandidates, SubsList, SystemInfo, TorrentHealth, UpdateState, VocabInfo, WordDraft,
 } from '@/common/types/ipc'
 import { logEvent } from './eventLog'
 
@@ -9,6 +9,7 @@ import { logEvent } from './eventLog'
 const QUIET: Record<string, true> = {
   media_save_position: true,
   media_torrent_health: true,
+  player_set_rect: true,
   patterns_exposure: true,
   annot_prioritize: true,
   vocab_lookup: true,
@@ -67,13 +68,24 @@ export const api = {
  sessionOpenFile: (path: string) => call<string>('session_open_file', { path }),
  sessionOpenPlaylistItem: (index: number) => call<string>('session_open_playlist_item', { index }),
  sessionReopen: (mediaId: string, fromStart?: boolean, at?: number) => call<string>('session_reopen', { mediaId, fromStart, at }),
+ playerOpen: (sessionId: string, at: number, audioIndex: number, rect: PlayerRect) =>
+  call<void>('player_open', { sessionId, at, audioIndex, rect }),
+ playerSetRect: (rect: PlayerRect) => call<void>('player_set_rect', { rect }),
+ playerCommand: (action: PlayerAction) => call<void>('player_command', { action }),
+ playerClose: () => call<void>('player_close'),
  mediaRecent: () => call<RecentMedia[]>('media_recent'),
  /** Forgets the analysis consent of a film, so reopening it asks again. */
  mediaResetAnnot: (mediaId: string) => call<void>('media_reset_annot', { mediaId }),
  /** Hides a film from «Недавних» or brings it back; nothing else about the film is deleted. */
  mediaSetHidden: (mediaId: string, hidden: boolean) => call<void>('media_set_hidden', { mediaId, hidden }),
- mediaOpenStream: (sessionId: string, at: number, audioIndex: number) =>
-  call<OpenStream>('media_open_stream', { sessionId, at, audioIndex }),
+ mediaOpenStream: (sessionId: string, at: number, audioIndex: number, caps?: { hevc?: boolean; hevc10?: boolean }) =>
+  call<OpenStream>('media_open_stream', {
+   sessionId,
+   at,
+   audioIndex,
+   ...(caps?.hevc !== undefined ? { hevc: caps.hevc } : {}),
+   ...(caps?.hevc10 !== undefined ? { hevc10: caps.hevc10 } : {}),
+  }),
  /** TorrServer peers, speed and buffer health; null for non-torrent sources and while it is silent. */
  mediaTorrentHealth: (sessionId: string) => call<TorrentHealth | null>('media_torrent_health', { sessionId }),
  mediaSavePosition: (mediaId: string, t: number) => call<void>('media_save_position', { mediaId, t }),
@@ -227,6 +239,7 @@ export type AppEvents = {
  'agent:done': { mediaId: string }
  'agent:error': { mediaId: string; message: string }
  'player:error': { message: string }
+ 'player:state': NativePlayerState
  'config:changed': { by: 'agent' | 'app' }
  'theme:changed': InirTheme
  'anki:index': AnkiCard[]
