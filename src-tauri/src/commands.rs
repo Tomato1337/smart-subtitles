@@ -426,33 +426,8 @@ pub async fn media_set_hidden(st: St<'_>, media_id: String, hidden: bool) -> Res
 
 #[tauri::command]
 pub async fn session_reopen(st: St<'_>, media_id: String, from_start: Option<bool>, at: Option<f64>) -> Res<String> {
-    type Row = (String, String, String, Option<String>, Option<i32>, Option<i64>, Option<String>, Option<String>, Option<u32>, Option<u32>);
     let mid = media_id.clone();
-    let row: Row = st.db(move |c| c.query_row(
-        "SELECT kind,source_url,title,original_title,year,tmdb_id,tmdb_type,imdb_id,season,episode FROM media WHERE id=?1",
-        [&mid],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
-    )).await?;
-    let (kind, url, title, original_title, year, tmdb_id, tmdb_type, imdb_id, season, episode) = row;
-    let (req, size) = if kind == "file" {
-        let path = url::Url::parse(&url).ok().and_then(|u| u.to_file_path().ok()).ok_or("битый путь")?;
-        let (req, size) = file_request(&path.to_string_lossy())?;
-        (req, Some(size))
-    } else {
-        let card = (original_title.is_some() || tmdb_id.is_some()).then(|| Card {
-            tmdb_id: tmdb_id.unwrap_or(0),
-            kind: tmdb_type.unwrap_or_else(|| "movie".into()),
-            title: title.clone(),
-            original_title,
-            year,
-            imdb_id,
-            poster: None,
-        });
-        (
-            SessionRequest { url, title, path: None, subtitles: vec![], resume_at: None, card, season, episode, episodes: vec![], playlist: vec![] },
-            None,
-        )
-    };
+    let (req, size) = st.db(move |c| Ok(session::load_reopen_request(c, &mid))).await??;
     session::open_with_options(&st, req, size, from_start == Some(true), at).await
 }
 

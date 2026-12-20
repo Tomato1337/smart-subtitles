@@ -172,11 +172,24 @@ fn poster_url_for(port: u16, media_id: &str, card: Option<&Card>) -> Option<Stri
     has_poster.then(|| crate::poster::url(port, media_id))
 }
 
-pub fn state_of(st: &AppState, s: &Session, p: &Probe, resume_at: f64, sub_offset: f64) -> SessionState {
+pub fn state_of(
+    st: &AppState,
+    s: &Session,
+    p: &Probe,
+    resume_at: f64,
+    sub_offset: f64,
+    saved_episode_title: Option<String>,
+) -> SessionState {
     let (season, episode) = season_episode_of(&s.req);
-    let episode_title = episode.and_then(|e| {
-        s.req.episodes.iter().find(|x| x.episode == e).and_then(|x| x.name_en.clone().or_else(|| x.name_ru.clone()))
-    });
+    let episode_title = episode
+        .and_then(|e| {
+            s.req
+                .episodes
+                .iter()
+                .find(|x| x.episode == e)
+                .and_then(|x| x.name_en.clone().or_else(|| x.name_ru.clone()))
+        })
+        .or(saved_episode_title);
     let url = &s.req.url;
     SessionState {
         session_id: s.id.clone(),
@@ -251,22 +264,7 @@ pub async fn open_with_options(
     {
         let (mid, r, title, original_title) = (media_id.clone(), req.clone(), title.clone(), original_title.clone());
         st.db(move |c| {
-            let card = r.card.as_ref();
-            c.execute(
-                "INSERT INTO media(id,kind,source_url,title,original_title,year,tmdb_id,tmdb_type,imdb_id,season,episode,episode_title,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-                 ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url,title=excluded.title,original_title=excluded.original_title,
-                   year=excluded.year,tmdb_id=excluded.tmdb_id,tmdb_type=excluded.tmdb_type,imdb_id=excluded.imdb_id,
-                   season=excluded.season,episode=excluded.episode,episode_title=excluded.episode_title,updated_at=excluded.updated_at,hidden=0",
-                rusqlite::params![
-                    mid, kind, r.url,
-                    title,
-                    original_title, card.and_then(|c| c.year),
-                    card.map(|c| c.tmdb_id).filter(|i| *i != 0), card.map(|c| c.kind.clone()), card.and_then(|c| c.imdb_id.clone()),
-                    season, episode, ep_title, now()
-                ],
-            )?;
-            Ok(())
+            persist_media_row(c, &mid, kind, &r, &title, original_title.as_deref(), season, episode, ep_title.as_deref())
         }).await?;
     }
 
@@ -409,13 +407,181 @@ async fn finish_open(st: &Arc<AppState>, s: &Arc<Session>) -> Result<(), String>
 pub async fn build_state(st: &Arc<AppState>, s: &Arc<Session>) -> Result<Option<SessionState>, String> {
     let Some(p) = s.probe.get() else { return Ok(None) };
     let mid = s.media_id.clone();
-    let (last, off): (f64, f64) = st.db(move |c| c.query_row("SELECT last_position, sub_offset FROM media WHERE id=?1", [&mid], |r| Ok((r.get(0)?, r.get(1)?)))).await?;
+    let (last, off, saved_ep_title): (f64, f64, Option<String>) = st
+        .db(move |c| {
+            c.query_row(
+                "SELECT last_position, sub_offset, episode_title FROM media WHERE id=?1",
+                [&mid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        })
+        .await?;
     let resume = match s.seek_at.filter(|t| t.is_finite() && *t >= 0.0) {
         Some(t) if p.duration > 0.0 => t.clamp(0.0, (p.duration - 0.5).max(0.0)),
         Some(t) => t.max(0.0),
         None => resume_position(last, s.req.resume_at, p.duration),
     };
-    Ok(Some(state_of(st, s, p, resume, off)))
+    Ok(Some(state_of(st, s, p, resume, off, saved_ep_title)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_media_row(
+    c: &rusqlite::Connection,
+    mid: &str,
+    kind: &str,
+    r: &SessionRequest,
+    title: &str,
+    original_title: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+    ep_title: Option<&str>,
+) -> rusqlite::Result<()> {
+    let card = r.card.as_ref();
+    let playlist_json = (!r.playlist.is_empty())
+        .then(|| serde_json::to_string(&r.playlist).ok())
+        .flatten();
+    let episodes_json = (!r.episodes.is_empty())
+        .then(|| serde_json::to_string(&r.episodes).ok())
+        .flatten();
+    let poster_url = card
+        .and_then(|c| c.poster.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    c.execute(
+        "INSERT INTO media(id,kind,source_url,title,original_title,year,tmdb_id,tmdb_type,imdb_id,season,episode,episode_title,playlist_json,episodes_json,poster_url,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+         ON CONFLICT(id) DO UPDATE SET
+           source_url=excluded.source_url,
+           title=excluded.title,
+           original_title=COALESCE(excluded.original_title, media.original_title),
+           year=COALESCE(excluded.year, media.year),
+           tmdb_id=COALESCE(excluded.tmdb_id, media.tmdb_id),
+           tmdb_type=COALESCE(excluded.tmdb_type, media.tmdb_type),
+           imdb_id=COALESCE(excluded.imdb_id, media.imdb_id),
+           season=COALESCE(excluded.season, media.season),
+           episode=COALESCE(excluded.episode, media.episode),
+           episode_title=COALESCE(excluded.episode_title, media.episode_title),
+           playlist_json=COALESCE(excluded.playlist_json, media.playlist_json),
+           episodes_json=COALESCE(excluded.episodes_json, media.episodes_json),
+           poster_url=COALESCE(excluded.poster_url, media.poster_url),
+           updated_at=excluded.updated_at,
+           hidden=0",
+        rusqlite::params![
+            mid,
+            kind,
+            r.url,
+            title,
+            original_title,
+            card.and_then(|c| c.year),
+            card.map(|c| c.tmdb_id).filter(|i| *i != 0),
+            card.map(|c| c.kind.clone()),
+            card.and_then(|c| c.imdb_id.clone()),
+            season,
+            episode,
+            ep_title,
+            playlist_json,
+            episodes_json,
+            poster_url,
+            now(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Rebuilds a `SessionRequest` from a saved `media` row (used by `session_reopen`), preserving
+/// the persisted playlist, episode titles, poster URL, and current playlist item's path/subtitles.
+pub(crate) fn load_reopen_request(
+    c: &rusqlite::Connection,
+    media_id: &str,
+) -> Result<(SessionRequest, Option<u64>), String> {
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<i32>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<u32>,
+        Option<u32>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Row = c
+        .query_row(
+            "SELECT kind,source_url,title,original_title,year,tmdb_id,tmdb_type,imdb_id,season,episode,playlist_json,episodes_json,poster_url FROM media WHERE id=?1",
+            [media_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                ))
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let (kind, url, title, original_title, year, tmdb_id, tmdb_type, imdb_id, season, episode, playlist_json, episodes_json, poster_url) = row;
+    let playlist: Vec<PlaylistItem> = playlist_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    let episodes: Vec<EpisodeInfo> = episodes_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    let poster = poster_url.filter(|s| !s.trim().is_empty());
+
+    if kind == "file" {
+        let path = url::Url::parse(&url).ok().and_then(|u| u.to_file_path().ok()).ok_or("битый путь")?;
+        let (mut req, size) = file_request(&path.to_string_lossy())?;
+        if !playlist.is_empty() {
+            req.playlist = playlist;
+        }
+        if !episodes.is_empty() {
+            req.episodes = episodes;
+        }
+        Ok((req, Some(size)))
+    } else {
+        let card = (original_title.is_some() || tmdb_id.is_some() || poster.is_some()).then(|| Card {
+            tmdb_id: tmdb_id.unwrap_or(0),
+            kind: tmdb_type.unwrap_or_else(|| "movie".into()),
+            title: title.clone(),
+            original_title,
+            year,
+            imdb_id,
+            poster,
+        });
+        let matched = playlist.iter().find(|i| i.url == url);
+        let path = matched.and_then(|i| i.path.clone());
+        let subtitles = matched.map(|i| i.subtitles.clone()).unwrap_or_default();
+        Ok((
+            SessionRequest {
+                url,
+                title,
+                path,
+                subtitles,
+                resume_at: None,
+                card,
+                season,
+                episode,
+                episodes,
+                playlist,
+            },
+            None,
+        ))
+    }
 }
 
 pub fn file_request(path: &str) -> Result<(SessionRequest, u64), String> {
@@ -677,5 +843,119 @@ mod tests {
         assert!(s.ffmpeg.lock().await.is_some());
         assert!(s.kill_ffmpeg_if_gen(2).await, "matching generation 2 must be killed");
         assert!(s.ffmpeg.lock().await.is_none());
+    }
+
+    #[test]
+    fn reopen_restores_playlist_episodes_poster_and_item_subtitles_and_preserves_across_empty_reopen() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+
+        let playlist = vec![
+            PlaylistItem {
+                title: "S01E01 Pilot".into(),
+                url: "http://127.0.0.1:8090/stream/Show.S01E01.mkv?link=abc&index=1&play".into(),
+                path: Some("Show.S01E01.mkv".into()),
+                subtitles: vec![SubRef { label: "EN 1".into(), url: "http://127.0.0.1:8090/sub/1.srt".into() }],
+            },
+            PlaylistItem {
+                title: "S01E02 Second".into(),
+                url: "http://127.0.0.1:8090/stream/Show.S01E02.mkv?link=abc&index=2&play".into(),
+                path: Some("Show.S01E02.mkv".into()),
+                subtitles: vec![SubRef { label: "EN 2".into(), url: "http://127.0.0.1:8090/sub/2.srt".into() }],
+            },
+        ];
+        let episodes = vec![
+            EpisodeInfo { episode: 1, name_ru: Some("Пилот".into()), name_en: Some("Pilot".into()) },
+            EpisodeInfo { episode: 2, name_ru: Some("Вторая".into()), name_en: Some("Cat's in the Bag".into()) },
+        ];
+        let ep1_req = SessionRequest {
+            url: playlist[0].url.clone(),
+            title: "Breaking Bad".into(),
+            path: playlist[0].path.clone(),
+            subtitles: playlist[0].subtitles.clone(),
+            resume_at: None,
+            card: Some(Card {
+                tmdb_id: 1396,
+                kind: "tv".into(),
+                title: "Во все тяжкие".into(),
+                original_title: Some("Breaking Bad".into()),
+                year: Some(2008),
+                imdb_id: Some("tt0903747".into()),
+                poster: Some("https://image.tmdb.org/t/p/w500/poster.jpg".into()),
+            }),
+            season: Some(1),
+            episode: Some(1),
+            episodes: episodes.clone(),
+            playlist: playlist.clone(),
+        };
+        let ep1_id = media_id_for(&ep1_req.url, None);
+        persist_media_row(
+            &conn,
+            &ep1_id,
+            "lampa",
+            &ep1_req,
+            "Во все тяжкие",
+            Some("Breaking Bad"),
+            Some(1),
+            Some(1),
+            Some("Pilot"),
+        )
+        .unwrap();
+
+        let bare_req = SessionRequest {
+            url: playlist[0].url.clone(),
+            title: "Во все тяжкие".into(),
+            path: None,
+            subtitles: vec![],
+            resume_at: None,
+            card: None,
+            season: Some(1),
+            episode: Some(1),
+            episodes: vec![],
+            playlist: vec![],
+        };
+        persist_media_row(&conn, &ep1_id, "lampa", &bare_req, "Во все тяжкие", None, Some(1), Some(1), None).unwrap();
+
+        let (reopened1, size1) = load_reopen_request(&conn, &ep1_id).unwrap();
+        assert_eq!(size1, None);
+        assert_eq!(reopened1.playlist.len(), 2);
+        assert_eq!(reopened1.playlist.iter().position(|i| i.url == reopened1.url), Some(0));
+        assert_eq!(reopened1.episodes.len(), 2);
+        assert_eq!(reopened1.episodes[1].name_en.as_deref(), Some("Cat's in the Bag"));
+        assert_eq!(reopened1.path.as_deref(), Some("Show.S01E01.mkv"));
+        assert_eq!(reopened1.subtitles.len(), 1);
+        assert_eq!(reopened1.subtitles[0].url, "http://127.0.0.1:8090/sub/1.srt");
+        assert_eq!(
+            reopened1.card.as_ref().and_then(|c| c.poster.as_deref()),
+            Some("https://image.tmdb.org/t/p/w500/poster.jpg")
+        );
+
+        let item2 = reopened1.playlist[1].clone();
+        let ep2_req = SessionRequest {
+            url: item2.url,
+            title: item2.title,
+            path: item2.path,
+            subtitles: item2.subtitles,
+            resume_at: None,
+            card: reopened1.card.clone(),
+            season: None,
+            episode: None,
+            episodes: reopened1.episodes.clone(),
+            playlist: reopened1.playlist.clone(),
+        };
+        let ep2_id = media_id_for(&ep2_req.url, None);
+        let (s2, e2) = season_episode_of(&ep2_req);
+        assert_eq!((s2, e2), (Some(1), Some(2)));
+        persist_media_row(&conn, &ep2_id, "lampa", &ep2_req, "Во все тяжкие", Some("Breaking Bad"), s2, e2, Some("Cat's in the Bag")).unwrap();
+
+        let (reopened2, _) = load_reopen_request(&conn, &ep2_id).unwrap();
+        assert_eq!(reopened2.playlist.len(), 2);
+        assert_eq!(reopened2.playlist.iter().position(|i| i.url == reopened2.url), Some(1));
+        assert_eq!(reopened2.subtitles.len(), 1);
+        assert_eq!(reopened2.subtitles[0].url, "http://127.0.0.1:8090/sub/2.srt");
+        assert_eq!(
+            reopened2.card.as_ref().and_then(|c| c.poster.as_deref()),
+            Some("https://image.tmdb.org/t/p/w500/poster.jpg")
+        );
     }
 }

@@ -109,6 +109,14 @@ CREATE TABLE known_word(
 CREATE INDEX known_word_created ON known_word(created_at DESC);
 ";
 
+/// v11: persist Lampa playlist, episode metadata and poster URL so reopening a series from
+/// «Продолжить просмотр» / «Недавних» keeps the episode switcher, episode titles and posters.
+const MIGRATION_11: &str = "
+ALTER TABLE media ADD COLUMN playlist_json TEXT;
+ALTER TABLE media ADD COLUMN episodes_json TEXT;
+ALTER TABLE media ADD COLUMN poster_url TEXT;
+";
+
 pub fn open(path: &std::path::Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
     init(&conn)?;
@@ -179,6 +187,12 @@ pub fn init(conn: &Connection) -> anyhow::Result<()> {
         tx.pragma_update(None, "user_version", 10)?;
         tx.commit()?;
     }
+    if v < 11 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_11)?;
+        tx.pragma_update(None, "user_version", 11)?;
+        tx.commit()?;
+    }
     // Proposals that already own job rows are reconciled by `anki::jobs::start`; only a legacy
     // `adding` proposal with no job behind it was interrupted by the restart.
     conn.execute(
@@ -213,11 +227,11 @@ mod tests {
         c.pragma_update(None, "user_version", 1).unwrap();
         init(&c).unwrap();
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         c.execute("INSERT INTO sub_sync(media_id,source_path,status,offset,support,detail,created_at) VALUES('m','/s.srt','done',0.5,7,NULL,0)", []).unwrap();
         init(&c).unwrap();
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         let n: i64 = c.query_row("SELECT count(*) FROM sub_sync", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
     }
